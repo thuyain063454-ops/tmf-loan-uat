@@ -22,6 +22,92 @@ st.set_page_config(
 
 DB_PATH = "data/tmf_database.db"
 
+# ---------------------------------------------------------
+# Hybrid Database Connector (Supabase PostgreSQL / SQLite Fallback)
+# ---------------------------------------------------------
+try:
+    import psycopg2
+    HAS_PG = True
+except ImportError:
+    HAS_PG = False
+
+try:
+    USE_PG = HAS_PG and ("DB_URL" in st.secrets)
+except Exception:
+    USE_PG = False
+
+
+class PGCursorWrapper:
+    def __init__(self, cur):
+        self._cur = cur
+
+    @property
+    def lastrowid(self):
+        try:
+            return self._cur.fetchone()[0] if self._cur.description else None
+        except Exception:
+            return None
+
+    def _convert_sql(self, sql: str) -> str:
+        s = sql.replace("?", "%s")
+        s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+        if "INSERT OR REPLACE INTO system_settings" in s:
+            s = (
+                "INSERT INTO system_settings (setting_key, setting_value) "
+                "VALUES (%s, %s) "
+                "ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value"
+            )
+        return s
+
+    def execute(self, sql: str, params=None):
+        s = self._convert_sql(sql)
+        if params is not None:
+            self._cur.execute(s, params)
+        else:
+            self._cur.execute(s)
+        return self
+
+    def executemany(self, sql: str, seq_of_params):
+        s = self._convert_sql(sql)
+        self._cur.executemany(s, seq_of_params)
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    @property
+    def description(self):
+        return self._cur.description
+
+
+class PGConnWrapper:
+    def __init__(self, dsn: str):
+        self._conn = psycopg2.connect(dsn)
+
+    def cursor(self):
+        return PGCursorWrapper(self._conn.cursor())
+
+    def execute(self, sql: str, params=None):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
+def get_db_conn():
+    if USE_PG:
+        return PGConnWrapper(st.secrets["DB_URL"])
+    return get_db_conn()
+
+
 
 def get_logo_base64():
     if os.path.exists(LOGO_PATH):
@@ -67,7 +153,7 @@ def verify_auth_token(username: str, token: str):
     if not hmac.compare_digest(sig, expected):
         return None
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     cur = conn.cursor()
     cur.execute(
         "SELECT username, role, is_active FROM users WHERE username=?",
@@ -84,7 +170,7 @@ def create_sqlite_backup_bytes() -> bytes:
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
         tmp_path = tmp.name
     try:
-        src = sqlite3.connect(DB_PATH)
+        src = get_db_conn()
         dst = sqlite3.connect(tmp_path)
         src.backup(dst)
         dst.close()
@@ -98,7 +184,7 @@ def create_sqlite_backup_bytes() -> bytes:
 
 def init_users_table():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     cur = conn.cursor()
     cur.execute(
         """
@@ -229,7 +315,7 @@ def classify_dpd(dpd: int) -> str:
 def log_audit(user: str, role: str, action: str, entity_type: str, entity_id: str, details: str = ""):
     """Process တိုင်းကို Audit Trail table ထဲတွင် အလိုအလျောက် မှတ်တမ်းတင်ရန်"""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         conn.execute(
             """
             INSERT INTO audit_trail (timestamp, username, role, action, entity_type, entity_id, details)
@@ -254,7 +340,7 @@ def log_audit(user: str, role: str, action: str, entity_type: str, entity_id: st
 def render_entity_audit_trail(entity_type: str, entity_id: str = "", title: str = "📜 Audit Trail (လုပ်ဆောင်မှု မှတ်တမ်း)"):
     """သက်ဆိုင်ရာ CIF / Loan Application / Loan / Collection အောက်တွင် Audit Trail ကို တိုက်ရိုက်ပြသရန်"""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         if entity_id:
             df = pd.read_sql_query(
                 """
@@ -291,7 +377,7 @@ def render_entity_audit_trail(entity_type: str, entity_id: str = "", title: str 
 
 
 def verify_login(username: str, password: str):
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     cur = conn.cursor()
     cur.execute(
         "SELECT username, password_hash, role, is_active FROM users WHERE username=?",
@@ -928,8 +1014,15 @@ LOAN_FIELD_LABELS = {
 # Database Setup & Auto-Migration (CIF + Edit Requests + Audit Trail + Collections)
 # ---------------------------------------------------------
 def ensure_column(cursor, table_name, col_name, col_def):
-    cursor.execute(f"PRAGMA table_info({table_name})")
-    existing = [row[1] for row in cursor.fetchall()]
+    if USE_PG:
+        cursor.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name=%s",
+            (table_name,),
+        )
+        existing = [row[0] for row in cursor.fetchall()]
+    else:
+        cursor.execute(f"PRAGMA table_info({table_name})")
+        existing = [row[1] for row in cursor.fetchall()]
     if existing and col_name not in existing:
         cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
 
@@ -950,7 +1043,7 @@ def generate_next_customer_code(cursor):
 
 def generate_next_app_id():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         row = conn.execute(
             "SELECT app_id FROM loan_applications WHERE app_id LIKE 'APP-%' ORDER BY app_id DESC LIMIT 1"
         ).fetchone()
@@ -1040,14 +1133,15 @@ def generate_and_save_schedule(cursor, loan_row):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     cursor = conn.cursor()
 
-    cursor.execute("PRAGMA table_info(customers)")
-    c_cols = [row[1] for row in cursor.fetchall()]
-    if c_cols and "nrc_passport" not in c_cols:
-        backup_name = f"customers_old_{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        cursor.execute(f"ALTER TABLE customers RENAME TO {backup_name}")
+    if not USE_PG:
+        cursor.execute("PRAGMA table_info(customers)")
+        c_cols = [row[1] for row in cursor.fetchall()]
+        if c_cols and "nrc_passport" not in c_cols:
+            backup_name = f"customers_old_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+            cursor.execute(f"ALTER TABLE customers RENAME TO {backup_name}")
 
     cursor.execute(
         """
@@ -1233,11 +1327,12 @@ def init_db():
     ensure_column(cursor, "loans", "accrued_interest_bal", "REAL DEFAULT 0")
     ensure_column(cursor, "loans", "suspended_interest_bal", "REAL DEFAULT 0")
 
-    cursor.execute("PRAGMA table_info(repayment_schedule)")
-    sched_cols = [row[1] for row in cursor.fetchall()]
-    if sched_cols and ("contract_no" in sched_cols or "loan_id" not in sched_cols or "principal_due" not in sched_cols):
-        cursor.execute("DROP TABLE IF EXISTS repayment_schedule_old")
-        cursor.execute("ALTER TABLE repayment_schedule RENAME TO repayment_schedule_old")
+    if not USE_PG:
+        cursor.execute("PRAGMA table_info(repayment_schedule)")
+        sched_cols = [row[1] for row in cursor.fetchall()]
+        if sched_cols and ("contract_no" in sched_cols or "loan_id" not in sched_cols or "principal_due" not in sched_cols):
+            cursor.execute("DROP TABLE IF EXISTS repayment_schedule_old")
+            cursor.execute("ALTER TABLE repayment_schedule RENAME TO repayment_schedule_old")
 
     cursor.execute(
         """
@@ -1395,7 +1490,7 @@ init_db()
 
 def load_customers_df():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df = pd.read_sql_query("SELECT * FROM customers ORDER BY COALESCE(customer_code, 'Z') ASC, id ASC", conn)
         conn.close()
         return df
@@ -1405,7 +1500,7 @@ def load_customers_df():
 
 def load_applications_df():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df = pd.read_sql_query("SELECT * FROM loan_applications ORDER BY app_id ASC", conn)
         conn.close()
         return df
@@ -1415,7 +1510,7 @@ def load_applications_df():
 
 def load_loans_df():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df = pd.read_sql_query("SELECT * FROM loans ORDER BY loan_id ASC", conn)
         conn.close()
         return df
@@ -1425,7 +1520,7 @@ def load_loans_df():
 
 def load_collections_df():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df = pd.read_sql_query("SELECT * FROM collection_entries ORDER BY col_id ASC", conn)
         conn.close()
         return df
@@ -1435,7 +1530,7 @@ def load_collections_df():
 
 def load_diary_df():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df = pd.read_sql_query("SELECT * FROM loan_diary ORDER BY due_date ASC, diary_id DESC", conn)
         conn.close()
         return df
@@ -1445,7 +1540,7 @@ def load_diary_df():
 
 def load_accrued_ledger_df(loan_id: str = ""):
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         if loan_id:
             df = pd.read_sql_query(
                 "SELECT * FROM accrued_income_ledger WHERE loan_id=? ORDER BY trx_date ASC, acc_id ASC",
@@ -1462,7 +1557,7 @@ def load_accrued_ledger_df(loan_id: str = ""):
 
 def load_iis_ledger_df(loan_id: str = ""):
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         if loan_id:
             df = pd.read_sql_query(
                 "SELECT * FROM iis_ledger WHERE loan_id=? ORDER BY trx_date ASC, iis_id ASC",
@@ -1479,7 +1574,7 @@ def load_iis_ledger_df(loan_id: str = ""):
 
 def load_gl_journal_df():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df = pd.read_sql_query("SELECT * FROM gl_journal_entries ORDER BY je_date DESC, je_id DESC", conn)
         conn.close()
         return df
@@ -1489,7 +1584,7 @@ def load_gl_journal_df():
 
 def load_penalty_log_df(loan_id: str = ""):
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         if loan_id:
             df = pd.read_sql_query(
                 "SELECT * FROM penalty_calculation_log WHERE loan_id=? ORDER BY calc_date ASC, pen_id ASC",
@@ -1539,7 +1634,7 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
 
     je_date_str = as_of_date.strftime("%Y-%m-%d")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     cur = conn.cursor()
 
     processed = 0
@@ -1718,7 +1813,7 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
 def auto_run_eod_catchup(penalty_rate_annual: float = 3.5):
     """App ဖွင့်တိုင်း/ရက်ကျော်တိုင်း EOD မ run ရသေးသော ရက်များကို အလိုအလျောက် တန်းပို့ပေးရန်"""
     today_d = datetime.today().date()
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     row = conn.execute(
         "SELECT setting_value FROM system_settings WHERE setting_key='last_eod_date'"
     ).fetchone()
@@ -1739,7 +1834,7 @@ def auto_run_eod_catchup(penalty_rate_annual: float = 3.5):
         cur_d = cur_d + relativedelta(days=1)
         ran_days += 1
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     conn.execute(
         "INSERT OR REPLACE INTO system_settings (setting_key, setting_value) VALUES ('last_eod_date', ?)",
         (today_d.strftime("%Y-%m-%d"),),
@@ -1814,7 +1909,7 @@ def build_master_diary_alerts(as_of_date) -> pd.DataFrame:
 
 def load_pending_counts():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         cur = conn.cursor()
         c_p = int(cur.execute("SELECT COUNT(*) FROM customers WHERE status='Pending'").fetchone()[0])
         a_p = int(cur.execute("SELECT COUNT(*) FROM loan_applications WHERE status='Pending'").fetchone()[0])
@@ -1830,7 +1925,7 @@ def load_pending_counts():
 
 def generate_next_loan_id():
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         row = conn.execute(
             "SELECT loan_id FROM loans WHERE loan_id LIKE 'L-%' ORDER BY loan_id DESC LIMIT 1"
         ).fetchone()
@@ -1966,7 +2061,7 @@ def build_delinquency_df(as_of_date) -> pd.DataFrame:
             if pd.notna(cr.get("customer_code")):
                 phone_map[str(cr["customer_code"])] = str(cr.get("phone_mobile") or "-")
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     df_sched_all = pd.read_sql_query("SELECT * FROM repayment_schedule ORDER BY loan_id ASC, installment_no ASC", conn)
     conn.close()
 
@@ -2413,16 +2508,17 @@ with st.sidebar:
             nav_btn("🛡️ Checker Queue", "🛡️ Checker Queue", badge=tot_pending_chk)
             nav_btn("👤 User Management", "👤 User Management")
             nav_btn("⚙️ EOD & IIS GL Ledger", "⚙️ EOD & IIS GL Ledger")
-            backup_bytes = create_sqlite_backup_bytes()
-            backup_name = f"tmf_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"
-            st.download_button(
-                "💾 Backup DB (.db)",
-                data=backup_bytes,
-                file_name=backup_name,
-                mime="application/octet-stream",
-                key="sidebar_db_backup_btn",
-                use_container_width=True,
-            )
+            if not USE_PG:
+                backup_bytes = create_sqlite_backup_bytes()
+                backup_name = f"tmf_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"
+                st.download_button(
+                    "💾 Backup DB (.db)",
+                    data=backup_bytes,
+                    file_name=backup_name,
+                    mime="application/octet-stream",
+                    key="sidebar_db_backup_btn",
+                    use_container_width=True,
+                )
 
     with st.expander("🛠️ Tools", expanded=False):
         nav_btn("📅 Repayment Schedule", "📅 Repayment Schedule")
@@ -2697,7 +2793,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve CIF", key=f"capp_{cid}", type="primary", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             cur = conn.cursor()
                             nrc_norm = normalize_nrc(str(row["nrc_passport"]))
                             cur.execute(
@@ -2725,7 +2821,7 @@ def render_checker_queue_realtime():
                                 st.rerun()
                     with b2:
                         if st.button("❌ Reject CIF", key=f"crej_{cid}", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             conn.execute(
                                 "UPDATE customers SET status=?, customer_code=NULL, approved_by=?, approved_at=?, checker_remark=? WHERE id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, cid),
@@ -2736,7 +2832,7 @@ def render_checker_queue_realtime():
                             st.rerun()
 
     with tab_e:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df_edits = pd.read_sql_query("SELECT * FROM customer_edit_requests WHERE status='Pending' ORDER BY request_id DESC", conn)
         conn.close()
         if df_edits.empty:
@@ -2755,7 +2851,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Edit", key=f"eapp_{req_id}", type="primary", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             cur = conn.cursor()
                             for col_name, vals in changes.items():
                                 val_save = int(vals["new"]) if col_name in ["aml_cft_checked", "kyc_checked"] else vals["new"]
@@ -2770,7 +2866,7 @@ def render_checker_queue_realtime():
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject Edit", key=f"erej_{req_id}", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             conn.execute(
                                 "UPDATE customer_edit_requests SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE request_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, req_id),
@@ -2798,7 +2894,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve App", key=f"aapp_{aid}", type="primary", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             conn.execute(
                                 "UPDATE loan_applications SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE app_id=?",
                                 ("Approved", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, aid),
@@ -2809,7 +2905,7 @@ def render_checker_queue_realtime():
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject App", key=f"arej_{aid}", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             conn.execute(
                                 "UPDATE loan_applications SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE app_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, aid),
@@ -2837,7 +2933,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Loan", key=f"lapp_{lid}", type="primary", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             cur = conn.cursor()
                             cur.execute(
                                 "UPDATE loans SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE loan_id=?",
@@ -2850,7 +2946,7 @@ def render_checker_queue_realtime():
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject Loan", key=f"lrej_{lid}", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             conn.execute(
                                 "UPDATE loans SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE loan_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, lid),
@@ -2861,7 +2957,7 @@ def render_checker_queue_realtime():
                             st.rerun()
 
     with tab_ale:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df_ale = pd.read_sql_query("SELECT * FROM app_loan_edit_requests WHERE status='Pending' ORDER BY request_id DESC", conn)
         conn.close()
         if df_ale.empty:
@@ -2883,7 +2979,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Edit", key=f"aleapp_{req_id}", type="primary", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             cur = conn.cursor()
                             tbl = "loan_applications" if etype == "LoanApplication" else "loans"
                             pk = "app_id" if etype == "LoanApplication" else "loan_id"
@@ -2921,7 +3017,7 @@ def render_checker_queue_realtime():
 
                     with b2:
                         if st.button("❌ Reject Edit", key=f"alerej_{req_id}", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             conn.execute(
                                 "UPDATE app_loan_edit_requests SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE request_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, req_id),
@@ -2958,7 +3054,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Collection", key=f"colapp_{col_id}", type="primary", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             cur = conn.cursor()
                             now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
                             cur.execute(
@@ -3022,7 +3118,7 @@ def render_checker_queue_realtime():
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject Collection", key=f"colrej_{col_id}", use_container_width=True):
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
                             conn.execute(
                                 "UPDATE collection_entries SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE col_id=?",
@@ -3059,7 +3155,7 @@ elif menu == "👤 Customer Registration (CIF)":
     dup_nrc = None
 
     if nrc_norm:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         cur = conn.cursor()
         cur.execute(
             "SELECT customer_code, full_name, nrc_passport, status FROM customers WHERE status != 'Rejected'"
@@ -3140,7 +3236,7 @@ elif menu == "👤 Customer Registration (CIF)":
                 st.warning("ကျေးဇူးပြု၍ 'အမည်အပြည့်အစုံ' နှင့် 'NRC/Passport' ကို မဖြစ်မနေ ဖြည့်ပါ။")
             else:
                 try:
-                    conn = sqlite3.connect(DB_PATH)
+                    conn = get_db_conn()
                     cur = conn.cursor()
                     cur.execute(
                         """
@@ -3226,7 +3322,7 @@ elif menu == "✏️ Edit Customer (CIF)":
                     st.warning("ဘာအချက်အလက်မှ မပြောင်းလဲရသေးပါ။")
                 else:
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    conn = sqlite3.connect(DB_PATH)
+                    conn = get_db_conn()
                     conn.execute(
                         """
                         INSERT INTO customer_edit_requests (
@@ -3346,7 +3442,7 @@ elif menu == "📝 Loan Application":
                     if req_amount <= 0:
                         st.warning("ချေးငွေပမာဏကို 0 ထက် ကြီးအောင် ထည့်ပါ။")
                     else:
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute(
                             """
                             INSERT INTO loan_applications (
@@ -3432,7 +3528,7 @@ elif menu == "📝 Loan Application":
                 eb1, eb2 = st.columns(2)
                 with eb1:
                     if st.button("💾 Save Changes (ပြင်ဆင်မှု သိမ်းမည်)", type="primary", use_container_width=True, key=f"ea_save_{eid}"):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute(
                             """
                             UPDATE loan_applications
@@ -3449,7 +3545,7 @@ elif menu == "📝 Loan Application":
                         st.rerun()
                 with eb2:
                     if st.button("🗑️ Delete This Pending Application", use_container_width=True, key=f"ea_del_{eid}"):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute("DELETE FROM loan_applications WHERE app_id=? AND status='Pending'", (eid,))
                         conn.commit()
                         conn.close()
@@ -3566,7 +3662,7 @@ elif menu == "✅ Loan Approval":
                             part_title, part_due, part_amt = "", None, 0.0
 
                 tenor_months = t_info["months"]
-                monthly_rate_pct = t_info["rate"] / 12.0
+                monthly_rate_pct = round(t_info["rate"] / 12.0, 2)
                 interest_method = "EMI (Reducing)" if p_cfg["method"] == "EMI" else "Bullet (Monthly Interest)"
                 maturity_date = disb_date + relativedelta(months=tenor_months)
                 next_loan_id = generate_next_loan_id()
@@ -3601,7 +3697,7 @@ elif menu == "✅ Loan Approval":
             )
 
         if save_btn and loan_amount > 0:
-            conn = sqlite3.connect(DB_PATH)
+            conn = get_db_conn()
             conn.execute(
                 """
                 INSERT INTO loans (
@@ -3697,7 +3793,7 @@ elif menu == "✅ Loan Approval":
                 pb1, pb2 = st.columns(2)
                 with pb1:
                     if st.button("💾 Save Loan Changes", type="primary", use_container_width=True, key=f"pl_save_{pl_id}"):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute(
                             "UPDATE loans SET loan_amount=?, collateral_type=?, collateral_desc=?, collateral_addr=? WHERE loan_id=? AND status='Pending'",
                             (pl_amt, pl_col, pl_desc.strip(), pl_addr.strip(), pl_id),
@@ -3709,7 +3805,7 @@ elif menu == "✅ Loan Approval":
                         st.rerun()
                 with pb2:
                     if st.button("🗑️ Delete Pending Loan (အပြီးဖျက်မည်)", use_container_width=True, key=f"pl_del_{pl_id}"):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute("DELETE FROM loans WHERE loan_id=? AND status='Pending'", (pl_id,))
                         conn.commit()
                         conn.close()
@@ -3766,7 +3862,7 @@ elif menu == "✏️ Edit Approved App / Loan":
                     elif not changes:
                         st.warning("ဘာအချက်အလက်မှ မပြောင်းလဲရသေးပါ။")
                     else:
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute(
                             """
                             INSERT INTO app_loan_edit_requests (
@@ -3819,7 +3915,7 @@ elif menu == "✏️ Edit Approved App / Loan":
                     elif not changes:
                         st.warning("ဘာအချက်အလက်မှ မပြောင်းလဲရသေးပါ။")
                     else:
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute(
                             """
                             INSERT INTO app_loan_edit_requests (
@@ -3860,7 +3956,7 @@ elif menu == "💳 Collection Entry":
             sel_loan = loan_map[st.selectbox("Loan A/C ရွေးပါ *", list(loan_map.keys()), key="col_loan_sel")]
             lid = str(sel_loan["loan_id"])
 
-            conn = sqlite3.connect(DB_PATH)
+            conn = get_db_conn()
             df_sched = pd.read_sql_query(
                 "SELECT installment_no, due_date, principal_due, interest_due, total_due, status FROM repayment_schedule WHERE loan_id=? ORDER BY installment_no ASC",
                 conn,
@@ -3937,7 +4033,7 @@ elif menu == "💳 Collection Entry":
                 remark = st.text_input("Remark")
                 if st.form_submit_button("Submit Collection for Checker Approval", type="primary"):
                     total_recv = round(cr_p + cr_i, 2)
-                    conn = sqlite3.connect(DB_PATH)
+                    conn = get_db_conn()
                     cur = conn.cursor()
                     cur.execute(
                         """
@@ -4015,7 +4111,7 @@ elif menu == "💳 Collection Entry":
                 with b1:
                     if st.button("💾 Save Changes (ပြင်ဆင်မှု သိမ်းမည်)", type="primary", use_container_width=True, key=f"ec_save_{ec_id}"):
                         ec_total = round(ec_crp + ec_cri, 2)
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute(
                             """
                             UPDATE collection_entries
@@ -4031,7 +4127,7 @@ elif menu == "💳 Collection Entry":
                         st.rerun()
                 with b2:
                     if st.button("🗑️ Delete Pending Collection (ဖျက်မည်)", use_container_width=True, key=f"ec_del_{ec_id}"):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute("DELETE FROM collection_entries WHERE col_id=? AND status='Pending'", (ec_id,))
                         conn.commit()
                         conn.close()
@@ -4083,7 +4179,7 @@ elif menu == "👤 User Management":
                     st.warning("Username နှင့် Password ကို မဖြစ်မနေ ဖြည့်ပါ။")
                 else:
                     try:
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute(
                             "INSERT INTO users (username, password_hash, role, full_name, is_active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
                             (new_uname.strip(), hash_password(new_pass), new_role, new_fullname.strip(), datetime.now().strftime("%Y-%m-%d %H:%M")),
@@ -4096,7 +4192,7 @@ elif menu == "👤 User Management":
                         st.error("ဒီ Username ရှိပြီးသား ဖြစ်နေပါသည်။")
 
     with tab_list:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df_u = pd.read_sql_query("SELECT username, full_name, role, is_active, created_at FROM users ORDER BY username ASC", conn)
         conn.close()
         df_u["Status"] = df_u["is_active"].apply(lambda x: "Active" if x == 1 else "Inactive")
@@ -4109,7 +4205,7 @@ elif menu == "👤 User Management":
             reset_pw = st.text_input("New Password (Reset ချရန်)", type="password", key="admin_reset_pw")
             if st.button("Reset Password", type="primary", use_container_width=True):
                 if reset_pw.strip():
-                    conn = sqlite3.connect(DB_PATH)
+                    conn = get_db_conn()
                     conn.execute("UPDATE users SET password_hash=? WHERE username=?", (hash_password(reset_pw), sel_u))
                     conn.commit()
                     conn.close()
@@ -4124,7 +4220,7 @@ elif menu == "👤 User Management":
                     st.warning("ကိုယ့် Account ကို ပြန်ပိတ်လို့ မရပါဘူး။")
                 else:
                     new_st = 0 if cur_status == 1 else 1
-                    conn = sqlite3.connect(DB_PATH)
+                    conn = get_db_conn()
                     conn.execute("UPDATE users SET is_active=? WHERE username=?", (new_st, sel_u))
                     conn.commit()
                     conn.close()
@@ -4137,7 +4233,7 @@ elif menu == "👤 User Management":
                 if sel_u == CURRENT_USER:
                     st.warning("ကိုယ့် Account ကို အပြီးဖျက်လို့ မရပါဘူး။")
                 else:
-                    conn = sqlite3.connect(DB_PATH)
+                    conn = get_db_conn()
                     conn.execute("DELETE FROM users WHERE username=?", (sel_u,))
                     conn.commit()
                     conn.close()
@@ -4162,14 +4258,14 @@ elif menu == "📅 Repayment Schedule":
         sel_lid = sel_loan["loan_id"]
 
         if st.button("♻️ Regenerate Schedule (DB အဟောင်းဖျက်ပြီး ပြန်တွက်မည်)", key=f"regen_{sel_lid}", type="primary"):
-            conn = sqlite3.connect(DB_PATH)
+            conn = get_db_conn()
             generate_and_save_schedule(conn.cursor(), sel_loan)
             conn.commit()
             conn.close()
             log_audit(CURRENT_USER, CURRENT_ROLE, "REGENERATE_SCHEDULE", "Loan", sel_lid, "Regenerated repayment schedule")
             st.rerun()
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         df_sched = pd.read_sql_query(
             "SELECT installment_no, due_date, principal_due, interest_due, total_due, ending_balance, status, paid_date FROM repayment_schedule WHERE loan_id=? ORDER BY installment_no ASC",
             conn,
@@ -4635,7 +4731,7 @@ elif menu == "🧾 Customer Ledger":
 
         # --- TAB 4: Repayment Schedule ---
         with tab_sched:
-            conn = sqlite3.connect(DB_PATH)
+            conn = get_db_conn()
             df_sched = pd.read_sql_query(
                 "SELECT installment_no, due_date, principal_due, interest_due, total_due, ending_balance, status, paid_date FROM repayment_schedule WHERE loan_id=? ORDER BY installment_no ASC",
                 conn,
@@ -4975,7 +5071,7 @@ elif menu == "📅 Loan Diary & Alerts":
                     lid = str(lrow["loan_id"]) if lrow is not None else ""
                     lac = str(lrow["loan_ac_no"]) if lrow is not None else "-"
                     cname = str(lrow["customer_name"]) if lrow is not None else "General"
-                    conn = sqlite3.connect(DB_PATH)
+                    conn = get_db_conn()
                     cur = conn.cursor()
                     cur.execute(
                         """
@@ -5021,7 +5117,7 @@ elif menu == "📅 Loan Diary & Alerts":
 
                         if st.form_submit_button("🔄 Confirm Renewal (အဟောင်းပိတ်ပြီး အသစ်သိမ်းမည်)", type="primary"):
                             now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            conn = sqlite3.connect(DB_PATH)
+                            conn = get_db_conn()
                             cur = conn.cursor()
                             cur.execute("UPDATE loan_diary SET status='Renewed' WHERE diary_id=?", (did,))
                             cur.execute(
@@ -5055,7 +5151,7 @@ elif menu == "📅 Loan Diary & Alerts":
                 b1, b2 = st.columns(2)
                 with b1:
                     if st.button("✅ Mark as Done / Renewed", type="primary", use_container_width=True):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute("UPDATE loan_diary SET status='Done / Renewed' WHERE diary_id=?", (did,))
                         conn.commit()
                         conn.close()
@@ -5063,7 +5159,7 @@ elif menu == "📅 Loan Diary & Alerts":
                         st.rerun()
                 with b2:
                     if st.button("🗑️ Delete Diary Item", use_container_width=True):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = get_db_conn()
                         conn.execute("DELETE FROM loan_diary WHERE diary_id=?", (did,))
                         conn.commit()
                         conn.close()
@@ -5485,7 +5581,7 @@ elif menu == "⚙️ EOD & IIS GL Ledger":
 
 elif menu == "📜 Audit Trail":
     st.title("Audit Trail (လုပ်ဆောင်မှု မှတ်တမ်းအားလုံး)")
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db_conn()
     df_audit = pd.read_sql_query("SELECT audit_id, timestamp, username, role, action, entity_type, entity_id, details FROM audit_trail ORDER BY audit_id DESC", conn)
     conn.close()
 
@@ -5537,7 +5633,7 @@ elif menu == "🔑 Change Password":
             elif new_pw1 != new_pw2:
                 st.error("Password အသစ် နှစ်ခု မတူညီပါ။")
             else:
-                conn = sqlite3.connect(DB_PATH)
+                conn = get_db_conn()
                 conn.execute("UPDATE users SET password_hash=? WHERE username=?", (hash_password(new_pw1), CURRENT_USER))
                 conn.commit()
                 conn.close()
