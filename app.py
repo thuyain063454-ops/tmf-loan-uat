@@ -41,12 +41,13 @@ class PGCursorWrapper:
     def __init__(self, cur):
         self._cur = cur
 
-    @property
-    def lastrowid(self):
-        try:
-            return self._cur.fetchone()[0] if self._cur.description else None
-        except Exception:
-            return None
+       @property
+    def description(self):
+        return self._cur.description
+
+    def close(self):
+        return self._cur.close()
+
 
     def _convert_sql(self, sql: str) -> str:
         s = sql.replace("?", "%s")
