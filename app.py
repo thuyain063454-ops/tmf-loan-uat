@@ -99,7 +99,7 @@ class PGConnWrapper:
         self._conn.commit()
 
     def close(self):
-        return self._cur.close()
+        return self._conn.close()
 
     # pd.read_sql_query() အတွက် PostgreSQL connection အစစ်ကို ပြန်ပေးရန်
     def __getattr__(self, name):
