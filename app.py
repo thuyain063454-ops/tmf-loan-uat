@@ -41,7 +41,7 @@ class PGCursorWrapper:
     def __init__(self, cur):
         self._cur = cur
 
-       @property
+    @property
     def description(self):
         return self._cur.description
 
