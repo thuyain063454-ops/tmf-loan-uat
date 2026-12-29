@@ -101,11 +101,15 @@ class PGConnWrapper:
     def close(self):
         self._conn.close()
 
+    # pd.read_sql_query() အတွက် PostgreSQL connection အစစ်ကို ပြန်ပေးရန်
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
 
 def get_db_conn():
     if USE_PG:
         return PGConnWrapper(st.secrets["DB_URL"])
-    return get_db_conn()
+    return sqlite3.connect(DB_PATH)
 
 
 
@@ -1487,14 +1491,15 @@ def init_db():
 
 init_db()
 
-
 def load_customers_df():
     try:
         conn = get_db_conn()
-        df = pd.read_sql_query("SELECT * FROM customers ORDER BY COALESCE(customer_code, 'Z') ASC, id ASC", conn)
+        raw_conn = conn._conn if USE_PG else conn
+        df = pd.read_sql_query("SELECT * FROM customers ORDER BY COALESCE(customer_code, 'Z') ASC, id ASC", raw_conn)
         conn.close()
         return df
-    except Exception:
+    except Exception as e:
+        st.error(f"Load Customers Error: {e}")
         return pd.DataFrame()
 
 
