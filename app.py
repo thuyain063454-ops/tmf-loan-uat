@@ -1513,24 +1513,53 @@ def load_applications_df():
         return pd.DataFrame()
 
 
+def load_customers_df():
+    try:
+        conn = get_db_conn()
+        raw_conn = conn._conn if USE_PG else conn
+        df = pd.read_sql_query("SELECT * FROM customers ORDER BY COALESCE(customer_code, 'Z') ASC, id ASC", raw_conn)
+        conn.close()
+        return df
+    except Exception as e:
+        st.error(f"Load Customers Error: {e}")
+        return pd.DataFrame()
+
+
+def load_applications_df():
+    try:
+        conn = get_db_conn()
+        raw_conn = conn._conn if USE_PG else conn
+        df = pd.read_sql_query("SELECT * FROM loan_applications ORDER BY app_id ASC", raw_conn)
+        conn.close()
+        return df
+    except Exception as e:
+        st.error(f"Load Applications Error: {e}")
+        return pd.DataFrame()
+
+
 def load_loans_df():
     try:
         conn = get_db_conn()
-        df = pd.read_sql_query("SELECT * FROM loans ORDER BY loan_id ASC", conn)
+        raw_conn = conn._conn if USE_PG else conn
+        df = pd.read_sql_query("SELECT * FROM loans ORDER BY loan_id ASC", raw_conn)
         conn.close()
         return df
-    except Exception:
+    except Exception as e:
+        st.error(f"Load Loans Error: {e}")
         return pd.DataFrame()
 
 
 def load_collections_df():
     try:
         conn = get_db_conn()
-        df = pd.read_sql_query("SELECT * FROM collection_entries ORDER BY col_id ASC", conn)
+        raw_conn = conn._conn if USE_PG else conn
+        df = pd.read_sql_query("SELECT * FROM collection_entries ORDER BY col_id ASC", raw_conn)
         conn.close()
         return df
-    except Exception:
+    except Exception as e:
+        st.error(f"Load Collections Error: {e}")
         return pd.DataFrame()
+
 
 
 def load_diary_df():
