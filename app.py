@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from dateutil.relativedelta import relativedelta
@@ -21,97 +22,6 @@ st.set_page_config(
 )
 
 DB_PATH = "data/tmf_database.db"
-
-# ---------------------------------------------------------
-# Hybrid Database Connector (Supabase PostgreSQL / SQLite Fallback)
-# ---------------------------------------------------------
-try:
-    import psycopg2
-    HAS_PG = True
-except ImportError:
-    HAS_PG = False
-
-try:
-    USE_PG = HAS_PG and ("DB_URL" in st.secrets)
-except Exception:
-    USE_PG = False
-
-
-class PGCursorWrapper:
-    def __init__(self, cur):
-        self._cur = cur
-
-    @property
-    def description(self):
-        return self._cur.description
-
-    def close(self):
-        return self._cur.close()
-
-
-    def _convert_sql(self, sql: str) -> str:
-        s = sql.replace("?", "%s")
-        s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
-        if "INSERT OR REPLACE INTO system_settings" in s:
-            s = (
-                "INSERT INTO system_settings (setting_key, setting_value) "
-                "VALUES (%s, %s) "
-                "ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value"
-            )
-        return s
-
-    def execute(self, sql: str, params=None):
-        s = self._convert_sql(sql)
-        if params is not None:
-            self._cur.execute(s, params)
-        else:
-            self._cur.execute(s)
-        return self
-
-    def executemany(self, sql: str, seq_of_params):
-        s = self._convert_sql(sql)
-        self._cur.executemany(s, seq_of_params)
-        return self
-
-    def fetchone(self):
-        return self._cur.fetchone()
-
-    def fetchall(self):
-        return self._cur.fetchall()
-
-    @property
-    def description(self):
-        return self._cur.description
-
-
-class PGConnWrapper:
-    def __init__(self, dsn: str):
-        self._conn = psycopg2.connect(dsn)
-
-    def cursor(self):
-        return PGCursorWrapper(self._conn.cursor())
-
-    def execute(self, sql: str, params=None):
-        cur = self.cursor()
-        cur.execute(sql, params)
-        return cur
-
-    def commit(self):
-        self._conn.commit()
-
-    def close(self):
-        return self._conn.close()
-
-    # pd.read_sql_query() အတွက် PostgreSQL connection အစစ်ကို ပြန်ပေးရန်
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-
-def get_db_conn():
-    if USE_PG:
-        return PGConnWrapper(st.secrets["DB_URL"])
-    return sqlite3.connect(DB_PATH)
-
 
 
 def get_logo_base64():
@@ -158,15 +68,21 @@ def verify_auth_token(username: str, token: str):
     if not hmac.compare_digest(sig, expected):
         return None
 
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     cur = conn.cursor()
+    ensure_column(cur, "users", "active_session_token", "TEXT")
     cur.execute(
-        "SELECT username, role, is_active FROM users WHERE username=?",
+        "SELECT username, role, is_active, active_session_token FROM users WHERE username=?",
         (username.strip(),),
     )
     row = cur.fetchone()
     conn.close()
-    if row and row[2] == 1 and row[1] in ["maker", "checker", "admin"]:
+    if (
+        row
+        and row[2] == 1
+        and row[1] in ["maker", "finance_maker", "checker", "finance_checker", "auditor", "admin"]
+        and (not row[3] or hmac.compare_digest(str(row[3]), token.strip()))
+    ):
         return {"username": row[0], "role": row[1]}
     return None
 
@@ -175,7 +91,7 @@ def create_sqlite_backup_bytes() -> bytes:
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
         tmp_path = tmp.name
     try:
-        src = get_db_conn()
+        src = sqlite3.connect(DB_PATH)
         dst = sqlite3.connect(tmp_path)
         src.backup(dst)
         dst.close()
@@ -187,9 +103,33 @@ def create_sqlite_backup_bytes() -> bytes:
             os.remove(tmp_path)
 
 
+def _safe_init_users_table(retries: int = 8, delay: float = 0.35):
+    import time
+    for attempt in range(retries):
+        try:
+            init_users_table()
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e).lower() and attempt < retries - 1:
+                time.sleep(delay * (attempt + 1))
+                continue
+            raise
+
+def ensure_column(cursor, table_name, col_name, col_def):
+    cursor.execute(f"PRAGMA table_info({table_name})")
+    existing = [row[1] for row in cursor.fetchall()]
+    if existing and col_name not in existing:
+        cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+
+
 def init_users_table():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
+    except Exception:
+        pass
     cur = conn.cursor()
     cur.execute(
         """
@@ -203,20 +143,208 @@ def init_users_table():
         )
         """
     )
+    ensure_column(cur, "users", "active_session_token", "TEXT")
     cur.execute("SELECT COUNT(*) FROM users")
     if cur.fetchone()[0] == 0:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        defaults = [
-            ("staff1", hash_password("123456"), "maker", "Staff 1", 1, now_str),
-            ("manager", hash_password("tmf@2026"), "checker", "Manager", 1, now_str),
-            ("admin", hash_password("tmf@2026"), "admin", "Admin (Maker & Checker)", 1, now_str),
+        admin_user = os.environ.get("TMF_ADMIN_USER", "admin").strip()
+        admin_pw_hash = os.environ.get("TMF_ADMIN_PW_HASH", "").strip().lower()
+        admin_pw_plain = os.environ.get("TMF_ADMIN_PW", "").strip()
+
+        if admin_pw_hash:
+            pw_to_store = admin_pw_hash
+        elif admin_pw_plain:
+            pw_to_store = hash_password(admin_pw_plain)
+        else:
+            pw_to_store = ""
+
+        if admin_user and pw_to_store:
+            cur.execute(
+                "INSERT INTO users (username, password_hash, role, full_name, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (admin_user, pw_to_store, "admin", "Administrator", 1, now_str),
+            )
+
+    else:
+        try:
+            cur.execute("UPDATE users SET role='admin' WHERE username='admin'")
+        except sqlite3.OperationalError:
+            pass
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS coa_master (
+            coa_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ac_group TEXT NOT NULL,
+            code TEXT NOT NULL UNIQUE,
+            ac_type TEXT NOT NULL,
+            statement TEXT NOT NULL DEFAULT 'BS',
+            normal_side TEXT NOT NULL DEFAULT 'Dr',
+            ac_detail TEXT NOT NULL,
+            opening_balance REAL DEFAULT 0.0,
+            is_active INTEGER DEFAULT 1,
+            created_by TEXT,
+            created_at TEXT
+        )
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS jv_upload_entries (
+            jv_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id TEXT NOT NULL,
+            voucher_no TEXT NOT NULL,
+            jv_date TEXT NOT NULL,
+            account_code TEXT NOT NULL,
+            account_name TEXT,
+            dr_amount REAL DEFAULT 0,
+            cr_amount REAL DEFAULT 0,
+            narration TEXT,
+            status TEXT DEFAULT 'Pending',
+            uploaded_by TEXT,
+            uploaded_at TEXT,
+            approved_by TEXT,
+            approved_at TEXT,
+            checker_remark TEXT
+        )
+        """
+    )
+
+    coa_cnt = cur.execute("SELECT COUNT(*) FROM coa_master").fetchone()[0]
+    gl_cnt = cur.execute("SELECT COUNT(*) FROM gl_journal_entries").fetchone()[0]
+    if coa_cnt == 69 and gl_cnt == 0:
+        cur.execute("DELETE FROM coa_master")
+        coa_cnt = 0
+    if coa_cnt == 0:
+        now_coa = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        seed_coa = [
+            ('Fixed Assets', '10101001', 'Non-current Assets', 'BS', 'Dr', 'CE - Computer & Office Supplies', 0.0, 1, "SYSTEM", now_coa),
+            ('Fixed Assets', '10101002', 'Non-current Assets', 'BS', 'Dr', 'OE - Office Supplies', 0.0, 1, "SYSTEM", now_coa),
+            ('Fixed Assets', '10101003', 'Non-current Assets', 'BS', 'Dr', 'FF - Furniture Supplies', 0.0, 1, "SYSTEM", now_coa),
+            ('Acc Depreciation', '10111001', 'Non-current Assets', 'BS', 'Cr', 'Acc Dep: CE - Computer & Office Supplies', 0.0, 1, "SYSTEM", now_coa),
+            ('Acc Depreciation', '10111002', 'Non-current Assets', 'BS', 'Cr', 'Acc Dep: OE - Office Supplies', 0.0, 1, "SYSTEM", now_coa),
+            ('Acc Depreciation', '10111003', 'Non-current Assets', 'BS', 'Cr', 'Acc Dep: FF - Furniture Supplies', 0.0, 1, "SYSTEM", now_coa),
+            ('Other Assets', '10201001', 'Non-current Assets', 'BS', 'Dr', 'Deferred Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('Other Assets', '10201002', 'Non-current Assets', 'BS', 'Dr', 'Suspense', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Receivable', '12101001', 'Receivable', 'BS', 'Dr', 'Loan Receivable_Business Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Receivable', '12101002', 'Receivable', 'BS', 'Dr', 'Loan Receivable_SME Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Receivable', '12101003', 'Receivable', 'BS', 'Dr', 'Loan Receivable_Hire Purchase', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Receivable', '12101004', 'Receivable', 'BS', 'Dr', 'Loan Receivable_Staff Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Receivable', '12101005', 'Receivable', 'BS', 'Dr', 'Loan Receivable_Agriculture Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Receivable', '12101006', 'Receivable', 'BS', 'Dr', 'Loan Receivable_Invoice Financing', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Receivable', '12101007', 'Receivable', 'BS', 'Dr', 'Loan Receivable_Project Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Interest Receivable', '12201001', 'Receivable', 'BS', 'Dr', 'Interest Receivable_Business Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Interest Receivable', '12201002', 'Receivable', 'BS', 'Dr', 'Interest Receivable_SME Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Interest Receivable', '12201003', 'Receivable', 'BS', 'Dr', 'Interest Receivable_Hire Purchase', 0.0, 1, "SYSTEM", now_coa),
+            ('Interest Receivable', '12201004', 'Receivable', 'BS', 'Dr', 'Interest Receivable_Staff Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Interest Receivable', '12201005', 'Receivable', 'BS', 'Dr', 'Interest Receivable_Agriculture Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Interest Receivable', '12201006', 'Receivable', 'BS', 'Dr', 'Interest Receivable_Invoice Financing', 0.0, 1, "SYSTEM", now_coa),
+            ('Interest Receivable', '12201007', 'Receivable', 'BS', 'Dr', 'Interest Receivable_Project Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Prepaid Expenses', '12301001', 'Current Assets', 'BS', 'Dr', 'Prepaid Other', 0.0, 1, "SYSTEM", now_coa),
+            ('Advance Tax', '12301002', 'Current Assets', 'BS', 'Dr', 'Advance Income Tax', 0.0, 1, "SYSTEM", now_coa),
+            ('Advance for Other', '12301003', 'Current Assets', 'BS', 'Dr', 'Advance - Salary', 0.0, 1, "SYSTEM", now_coa),
+            ('Advance for Other', '12301004', 'Current Assets', 'BS', 'Dr', 'Advance - Other', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440151', 'Current Assets', 'BS', 'Dr', 'AYA YGN TMF (SS) - 40036198038', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440152', 'Current Assets', 'BS', 'Dr', 'AYA YGN TMF (SC) - 10004723661', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440153', 'Current Assets', 'BS', 'Dr', 'AYA YGN TMF (NS) - 20030373046', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440154', 'Current Assets', 'BS', 'Dr', 'AYA YGN TMF (NC) - 10004723650', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440155', 'Current Assets', 'BS', 'Dr', 'AYA YGN TMF (SS) - 40037292728', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440156', 'Current Assets', 'BS', 'Dr', 'AYA YGN TMF (SC) - 10004777442', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440157', 'Current Assets', 'BS', 'Dr', 'A Bank YGN TMF Spe (Saving) - 049053', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440158', 'Current Assets', 'BS', 'Dr', 'A Bank YGN TMF Spe (Current) - 039383', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440159', 'Current Assets', 'BS', 'Dr', 'A Bank YGN TMF (Saving) - 015760', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440160', 'Current Assets', 'BS', 'Dr', 'A Bank YGN TMF (Current) - 030783', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440161', 'Current Assets', 'BS', 'Dr', 'UAB YGN TMF (SS) - 027070100005134', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash at Bank', '1440162', 'Current Assets', 'BS', 'Dr', 'UAB YGN TMF (SC) - 027010100013739', 0.0, 1, "SYSTEM", now_coa),
+            ('Cash In Hand', '1750101', 'Current Assets', 'BS', 'Dr', 'CH_Treasury', 0.0, 1, "SYSTEM", now_coa),
+            ('Capital', '20101001', 'Equity', 'BS', 'Cr', 'Advance Capital', 0.0, 1, "SYSTEM", now_coa),
+            ('Capital', '20101002', 'Equity', 'BS', 'Cr', 'General Reserve', 0.0, 1, "SYSTEM", now_coa),
+            ('Capital', '20101003', 'Equity', 'BS', 'Cr', 'Retained Earning', 0.0, 1, "SYSTEM", now_coa),
+            ('Capital', '20101004', 'Equity', 'BS', 'Cr', 'Profit & Loss for the Year', 0.0, 1, "SYSTEM", now_coa),
+            ('Other Payable', '20102001', 'Non-current Liabilities', 'BS', 'Cr', 'Intercompany Payable', 0.0, 1, "SYSTEM", now_coa),
+            ('Provision Expenses', '20201001', 'Current Liabilities', 'BS', 'Cr', 'Prov: for General Loan Loss', 0.0, 1, "SYSTEM", now_coa),
+            ('Provision Expenses', '20201002', 'Current Liabilities', 'BS', 'Cr', 'Prov: for Specific Loan Loss', 0.0, 1, "SYSTEM", now_coa),
+            ('Provision Tax', '20301001', 'Current Liabilities', 'BS', 'Cr', 'Prov: Income Tax', 0.0, 1, "SYSTEM", now_coa),
+            ('Other Payable', '20501001', 'Payable', 'BS', 'Cr', 'Temporary Income', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001001', 'Payable', 'PL', 'Cr', 'Income_Loan Interest (Staff Loan)', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001002', 'Payable', 'PL', 'Cr', 'Income_Documentation & Other', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001003', 'Income', 'PL', 'Cr', 'Income_Business Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001004', 'Income', 'PL', 'Cr', 'Income_SME Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001005', 'Income', 'PL', 'Cr', 'Income_HP Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001006', 'Income', 'PL', 'Cr', 'Income_Staff Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001007', 'Income', 'PL', 'Cr', 'Income_Agri Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001008', 'Income', 'PL', 'Cr', 'Income_Invoicing Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Loan Interest Income', '40001009', 'Income', 'PL', 'Cr', 'Income_Project Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Penalty Income', '40002001', 'Income', 'PL', 'Cr', 'Penalty Income_Business Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Penalty Income', '40002002', 'Income', 'PL', 'Cr', 'Penalty Income_SME Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Penalty Income', '40002003', 'Income', 'PL', 'Cr', 'Penalty Income_HP Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Penalty Income', '40002004', 'Income', 'PL', 'Cr', 'Penalty Income_Staff Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Penalty Income', '40002005', 'Income', 'PL', 'Cr', 'Penalty Income_Agri Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Penalty Income', '40002006', 'Income', 'PL', 'Cr', 'Penalty Income_Invoice Financing', 0.0, 1, "SYSTEM", now_coa),
+            ('Penalty Income', '40002007', 'Income', 'PL', 'Cr', 'Penalty Income_Project Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Service Income', '40003001', 'Income', 'PL', 'Cr', 'Service Income_Business Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Service Income', '40003002', 'Income', 'PL', 'Cr', 'Service Income_SME Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Service Income', '40003003', 'Income', 'PL', 'Cr', 'Service Income_HP Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Service Income', '40003004', 'Income', 'PL', 'Cr', 'Service Income_Staff Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Service Income', '40003005', 'Income', 'PL', 'Cr', 'Service Income_Agriculture Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Service Income', '40003006', 'Income', 'PL', 'Cr', 'Service Income_Invoice Financing', 0.0, 1, "SYSTEM", now_coa),
+            ('Service Income', '40003007', 'Income', 'PL', 'Cr', 'Service Income_Project Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Commission Income', '40004001', 'Income', 'PL', 'Cr', 'Commission Income_HP Loan', 0.0, 1, "SYSTEM", now_coa),
+            ('Stamp Fee', '40005001', 'Income', 'PL', 'Cr', 'Stamp Fee', 0.0, 1, "SYSTEM", now_coa),
+            ('Document Fees', '40006001', 'Income', 'PL', 'Cr', 'Document Fees', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001001', 'Expenses', 'PL', 'Dr', 'GAE_Staff Salary', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001002', 'Expenses', 'PL', 'Dr', 'GAE_SSB', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001003', 'Expenses', 'PL', 'Dr', 'GAE_Staff Welfare', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001004', 'Expenses', 'PL', 'Dr', 'GAE_Uniform Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001005', 'Expenses', 'PL', 'Dr', 'GAE_Training Fees', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001006', 'Expenses', 'PL', 'Dr', 'GAE_Staff Meal Allowance', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001007', 'Expenses', 'PL', 'Dr', 'GAE_Fuel Expenses (Generator)', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001008', 'Expenses', 'PL', 'Dr', 'GAE_Fuel & Gas Expenses (Motor Vehicle)', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001009', 'Expenses', 'PL', 'Dr', 'GAE_Registration Fees', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001010', 'Expenses', 'PL', 'Dr', 'GAE_Insurance Expense', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001011', 'Expenses', 'PL', 'Dr', 'GAE_Electric Meter Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001012', 'Expenses', 'PL', 'Dr', 'GAE_Internet Bill Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001013', 'Expenses', 'PL', 'Dr', 'GAE_Phone Bill Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001014', 'Expenses', 'PL', 'Dr', 'GAE_Legal & Advisor Fees', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001015', 'Expenses', 'PL', 'Dr', 'GAE_Audit Fees', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001016', 'Expenses', 'PL', 'Dr', 'GAE_Printing & Stationery', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001017', 'Expenses', 'PL', 'Dr', 'GAE_Postage', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001018', 'Expenses', 'PL', 'Dr', 'GAE_YCDC Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001019', 'Expenses', 'PL', 'Dr', 'GAE_General Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001020', 'Expenses', 'PL', 'Dr', 'GAE_Entertainment', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001021', 'Expenses', 'PL', 'Dr', 'GAE_Travelling (Local)', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001022', 'Expenses', 'PL', 'Dr', 'GAE_Hostel Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001023', 'Expenses', 'PL', 'Dr', 'GAE_Bank Charges', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001024', 'Expenses', 'PL', 'Dr', 'GAE_Donation', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001025', 'Expenses', 'PL', 'Dr', 'GAE_Office Utilities/Supplies', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001026', 'Expenses', 'PL', 'Dr', 'GAE_Transportation Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('General Admin Expenses', '60001027', 'Expenses', 'PL', 'Dr', 'GAE_Stamp Duty Fees', 0.0, 1, "SYSTEM", now_coa),
+            ('Repair & Maintenance Expenses', '60002001', 'Expenses', 'PL', 'Dr', 'R&M_Office Building', 0.0, 1, "SYSTEM", now_coa),
+            ('Repair & Maintenance Expenses', '60002002', 'Expenses', 'PL', 'Dr', 'R&M_Office Equipment', 0.0, 1, "SYSTEM", now_coa),
+            ('Repair & Maintenance Expenses', '60002003', 'Expenses', 'PL', 'Dr', 'R&M_Machine_External', 0.0, 1, "SYSTEM", now_coa),
+            ('Repair & Maintenance Expenses', '60002004', 'Expenses', 'PL', 'Dr', 'R&M_Car_External', 0.0, 1, "SYSTEM", now_coa),
+            ('Repair & Maintenance Expenses', '60002005', 'Expenses', 'PL', 'Dr', 'R&M_Other', 0.0, 1, "SYSTEM", now_coa),
+            ('Repair & Maintenance Expenses', '60002006', 'Expenses', 'PL', 'Dr', 'R&M_Electrical Charges', 0.0, 1, "SYSTEM", now_coa),
+            ('Rental Expenses', '60003001', 'Expenses', 'PL', 'Dr', 'Rental_Office Building', 0.0, 1, "SYSTEM", now_coa),
+            ('Sales & Marketing Expenses', '60004001', 'Expenses', 'PL', 'Dr', 'SME_Advertising', 0.0, 1, "SYSTEM", now_coa),
+            ('Sales & Marketing Expenses', '60004002', 'Expenses', 'PL', 'Dr', 'SME_Bad Debts', 0.0, 1, "SYSTEM", now_coa),
+            ('Tax Expenses', '60005001', 'Expenses', 'PL', 'Dr', 'Income Tax Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('Tax Expenses', '60005002', 'Expenses', 'PL', 'Dr', 'Other Tax Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('Tax Expenses', '60005003', 'Expenses', 'PL', 'Dr', 'Commercial Tax Expenses', 0.0, 1, "SYSTEM", now_coa),
+            ('Other Income & Expenses', '70001001', 'Other Income', 'PL', 'Cr', 'Bank Interest Income', 0.0, 1, "SYSTEM", now_coa),
+            ('Other Income & Expenses', '70002001', 'Other Income', 'PL', 'Cr', 'Miscellaneous Income', 0.0, 1, "SYSTEM", now_coa),
+            ('Sundry Deposit A/C', '20501001', 'Current Liabilities', 'BS', 'Cr', 'Sundry Deposit A/C - Advance Collection', 0.0, 1, "SYSTEM", now_coa),
+            ('Accrued Operating Expenses', '20501002', 'Current Liabilities', 'BS', 'Cr', 'Accrued Operating Expenses', 0.0, 1, "SYSTEM", now_coa),
         ]
         cur.executemany(
-            "INSERT INTO users (username, password_hash, role, full_name, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            defaults,
+            """
+            INSERT OR IGNORE INTO coa_master (
+                ac_group, code, ac_type, statement, normal_side, ac_detail, opening_balance, is_active, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            seed_coa,
         )
-    else:
-        cur.execute("UPDATE users SET role='admin' WHERE username='admin'")
+
     conn.commit()
     conn.close()
 
@@ -320,7 +448,7 @@ def classify_dpd(dpd: int) -> str:
 def log_audit(user: str, role: str, action: str, entity_type: str, entity_id: str, details: str = ""):
     """Process တိုင်းကို Audit Trail table ထဲတွင် အလိုအလျောက် မှတ်တမ်းတင်ရန်"""
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         conn.execute(
             """
             INSERT INTO audit_trail (timestamp, username, role, action, entity_type, entity_id, details)
@@ -345,7 +473,7 @@ def log_audit(user: str, role: str, action: str, entity_type: str, entity_id: st
 def render_entity_audit_trail(entity_type: str, entity_id: str = "", title: str = "📜 Audit Trail (လုပ်ဆောင်မှု မှတ်တမ်း)"):
     """သက်ဆိုင်ရာ CIF / Loan Application / Loan / Collection အောက်တွင် Audit Trail ကို တိုက်ရိုက်ပြသရန်"""
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         if entity_id:
             df = pd.read_sql_query(
                 """
@@ -382,7 +510,7 @@ def render_entity_audit_trail(entity_type: str, entity_id: str = "", title: str 
 
 
 def verify_login(username: str, password: str):
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     cur = conn.cursor()
     cur.execute(
         "SELECT username, password_hash, role, is_active FROM users WHERE username=?",
@@ -502,11 +630,24 @@ if not st.session_state["logged_in"]:
             user_info = verify_login(username, password)
             if user_info:
                 exp_ts = int(datetime.now().timestamp()) + (12 * 3600)
+                new_tok = make_auth_token(user_info["username"], exp_ts)
+                try:
+                    conn_tok = sqlite3.connect(DB_PATH, timeout=30.0)
+                    ensure_column(conn_tok.cursor(), "users", "active_session_token", "TEXT")
+                    conn_tok.execute(
+                        "UPDATE users SET active_session_token=? WHERE username=?",
+                        (new_tok, user_info["username"]),
+                    )
+                    conn_tok.commit()
+                    conn_tok.close()
+                except Exception:
+                    pass
                 st.session_state["logged_in"] = True
                 st.session_state["current_user"] = user_info["username"]
                 st.session_state["current_role"] = user_info["role"]
+                st.session_state["auth_token"] = new_tok
                 st.query_params["u"] = user_info["username"]
-                st.query_params["t"] = make_auth_token(user_info["username"], exp_ts)
+                st.query_params["t"] = new_tok
                 if "r" in st.query_params:
                     del st.query_params["r"]
                 log_audit(user_info["username"], user_info["role"], "LOGIN", "User", user_info["username"], "User logged in")
@@ -532,13 +673,66 @@ if not st.session_state["logged_in"]:
 
 CURRENT_USER = st.session_state["current_user"]
 CURRENT_ROLE = st.session_state["current_role"]
+VALID_ROLES = ["maker", "finance_maker", "checker", "finance_checker", "auditor", "admin"]
+IS_ADMIN = CURRENT_ROLE == "admin"
+IS_AUDITOR = CURRENT_ROLE == "auditor"
+IS_LOAN_MAKER = CURRENT_ROLE == "maker"
+IS_FIN_MAKER = CURRENT_ROLE == "finance_maker"
+IS_LOAN_CHECKER = CURRENT_ROLE == "checker"
+IS_FIN_CHECKER = CURRENT_ROLE == "finance_checker"
+
 IS_MAKER = CURRENT_ROLE in ["maker", "admin"]
 IS_CHECKER = CURRENT_ROLE in ["checker", "admin"]
-IDLE_TIMEOUT_SECONDS = 60 * 60  # စမ်းချင်ရင် 30 (စက္ကန့် ၃၀) လို့ ခဏပြောင်းကြည့်ပါ
+CAN_LOAN_ENTRY = CURRENT_ROLE in ["maker", "admin"]
+CAN_LOAN_APPROVE = CURRENT_ROLE in ["checker", "admin"]
+CAN_FIN_ENTRY = CURRENT_ROLE in ["finance_maker", "finance_checker", "admin"]
+CAN_FIN_APPROVE = CURRENT_ROLE in ["finance_checker", "admin"]
+CAN_VIEW_FINANCE = CURRENT_ROLE in ["finance_maker", "finance_checker", "auditor", "admin"]
+CAN_VIEW_LOAN_REPORTS = CURRENT_ROLE in ["maker", "checker", "auditor", "admin"]
+CAN_MANAGE_USERS = CURRENT_ROLE == "admin"
+
+MENU_ROLE_MAP = {
+    "📊 Overview": set(VALID_ROLES),
+    "👤 Customer Registration (CIF)": {"maker", "checker", "auditor", "admin"},
+    "✏️ Edit Customer (CIF)": {"maker", "checker", "auditor", "admin"},
+    "📝 Loan Application": {"maker", "checker", "auditor", "admin"},
+    "✅ Loan Approval": {"maker", "checker", "auditor", "admin"},
+    "✏️ Edit Approved App / Loan": {"maker", "checker", "auditor", "admin"},
+    "💳 Collection Entry": {"maker", "checker", "auditor", "admin"},
+    "🛡️ Checker Queue": {"checker", "finance_checker", "admin"},
+    "⚙️ Loan Product Setup": {"checker", "auditor", "admin"},
+    "👤 User Management": {"admin"},
+    "⚙️ EOD & IIS GL Ledger": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "📅 Repayment Schedule": {"maker", "checker", "auditor", "admin"},
+    "🧮 Loan Calculator": {"maker", "checker", "auditor", "admin"},
+    "👥 Customer List (CIF)": {"maker", "checker", "auditor", "admin"},
+    "📋 Loan Application List": {"maker", "checker", "auditor", "admin"},
+    "📃 Loan Approved List": {"maker", "checker", "auditor", "admin"},
+    "🧾 Customer Ledger": {"maker", "checker", "auditor", "admin"},
+    "📒 Ledger Listing": {"maker", "checker", "auditor", "admin"},
+    "📞 Collection Follow-up List": {"maker", "checker", "auditor", "admin"},
+    "💵 Collection Received List": {"maker", "checker", "auditor", "admin"},
+    "📅 Loan Diary & Alerts": {"maker", "checker", "auditor", "admin"},
+    "📊 Loan Classification / Aging": {"maker", "checker", "auditor", "admin"},
+    "📜 Audit Trail": {"maker", "checker", "finance_checker", "auditor", "admin"},
+    "📑 Reports": {"maker", "checker", "finance_checker", "auditor", "admin"},
+    "🏛️ Sector-wise Loan Portfolio": {"maker", "checker", "auditor", "admin"},
+    "🏛️ Collateral-wise Loan Portfolio": {"maker", "checker", "auditor", "admin"},
+    "🏛️ Loan Portfolio Register": {"maker", "checker", "auditor", "admin"},
+    "🏦 COA Management": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "📤 JV CSV Upload": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "📘 Subsidiary Ledger": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "📗 General Ledger (Detail)": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "⚖️ Trial Balance": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "📉 SOPL (P&L)": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "🏛️ SOFP (Balance Sheet)": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "📊 Balance Sheet (Report)": {"finance_maker", "finance_checker", "auditor", "admin"},
+    "🔑 Change Password": set(VALID_ROLES),
+}
+IDLE_TIMEOUT_SECONDS = 60 * 60
 
 now_ts = int(datetime.now().timestamp())
 
-# အသုံးပြုသူက ခလုတ်နှိပ်/Page ပြောင်းချိန်တိုင်း last_activity_ts ကို အသစ်မှတ်မည်
 if "last_activity_ts" not in st.session_state:
     st.session_state["last_activity_ts"] = now_ts
 
@@ -563,12 +757,40 @@ def check_and_logout_if_idle():
         st.rerun(scope="app")
 
 
-# ၁) Page အသစ်ပြောင်း/ခလုတ်နှိပ်ချိန်မှာ စစ်မည်
 check_and_logout_if_idle()
+_sess_tok = st.session_state.get("auth_token") or st.query_params.get("t", "")
+if _sess_tok:
+    try:
+        _conn_s = sqlite3.connect(DB_PATH, timeout=30.0)
+        _cur_s = _conn_s.cursor()
+        ensure_column(_cur_s, "users", "active_session_token", "TEXT")
+        _db_tok_row = _cur_s.execute(
+            "SELECT active_session_token FROM users WHERE username=?",
+            (CURRENT_USER,),
+        ).fetchone()
+        _conn_s.close()
+        _db_tok = (_db_tok_row[0] or "") if _db_tok_row else ""
+        if _db_tok and not hmac.compare_digest(_db_tok, str(_sess_tok).strip()):
+            log_audit(
+                CURRENT_USER,
+                CURRENT_ROLE,
+                "SESSION_KICKED",
+                "User",
+                CURRENT_USER,
+                "Logged out because account signed in on another device",
+            )
+            st.session_state["logged_in"] = False
+            st.session_state["current_user"] = ""
+            st.session_state["current_role"] = ""
+            st.session_state.pop("auth_token", None)
+            st.query_params.clear()
+            st.warning("⚠️ ဤအကောင့်ကို အခြားစက်တစ်ခုတွင် ထပ်မံဝင်ရောက်လိုက်သဖြင့် ဤစက်မှ အလိုအလျောက် ထွက်လိုက်ပါသည်။")
+            st.stop()
+    except Exception:
+        pass
 st.session_state["last_activity_ts"] = now_ts
 
 
-# ၂) ဘာမှမထိဘဲ ထိုင်နေလည်း ၁၀ စက္ကန့်တစ်ခါ သူ့အလိုလို စစ်ပြီး Logout ထုတ်ပေးမည်
 @st.fragment(run_every=10)
 def idle_watchdog():
     check_and_logout_if_idle()
@@ -712,7 +934,7 @@ st.markdown(
 
 
 # ---------------------------------------------------------
-# Product, Collateral & CBM Annex Configuration
+# Default Seed Product, Collateral & CBM Annex Configuration
 # ---------------------------------------------------------
 PRODUCT_CONFIG = {
     "Hire Purchase": {
@@ -915,6 +1137,7 @@ def map_collateral_to_p2(col_type: str) -> str:
 
 MSME_OPTIONS = ["-", "မရှိ", "အသေးစား (Micro)", "အငယ်စား (Small)", "အလတ်စား (Medium)"]
 RELATED_PARTY_OPTIONS = ["မရှိ", "ရှိ"]
+GENDER_OPTIONS = ["ကျား (Male)", "မ (Female)"]
 
 DOC_FEE = 5000.00
 STAMP_DUTY_PCT = 0.5
@@ -927,7 +1150,9 @@ CIF_FIELD_LABELS = {
     "customer_code": "Customer ID",
     "aml_cft_checked": "AML/CFT စစ်ဆေးပြီး",
     "kyc_checked": "KYC စစ်ဆေးပြီး",
-    "full_name": "အမည်အပြည့်အစုံ",
+    "full_name": "အမည်အပြည့်အစုံ (မြန်မာ)",
+    "full_name_en": "အမည်အပြည့်အစုံ (English)",
+    "gender": "ကျား / မ (Gender)",
     "father_name": "အဖအမည်",
     "nrc_passport": "NRC / Passport အမှတ်",
     "dob": "မွေးသက္ကရာဇ်",
@@ -1002,6 +1227,7 @@ LOAN_FIELD_LABELS = {
     "related_party_flag": "ဆက်နွယ်သူ (ရှိ/မရှိ)",
     "capital_excess_flag": "အဓိကမတည် ၁၀% ကျော်",
     "disbursement_date": "ငွေထုတ်ရက်စွဲ (Disbursement Date)",
+    "first_repayment_date": "ပထမဆုံး စဆပ်ရမည့်ရက် (First Repayment Date)",
     "maturity_date": "သက်တမ်းပြည့်ရက်စွဲ (Maturity Date)",
     "loan_amount": "ခွင့်ပြုချေးငွေပမာဏ (MMK)",
     "interest_rate_monthly": "လစဉ်အတိုးနှုန်း (%)",
@@ -1016,18 +1242,11 @@ LOAN_FIELD_LABELS = {
 
 
 # ---------------------------------------------------------
-# Database Setup & Auto-Migration (CIF + Edit Requests + Audit Trail + Collections)
+# Database Setup & Auto-Migration
 # ---------------------------------------------------------
 def ensure_column(cursor, table_name, col_name, col_def):
-    if USE_PG:
-        cursor.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name=%s",
-            (table_name,),
-        )
-        existing = [row[0] for row in cursor.fetchall()]
-    else:
-        cursor.execute(f"PRAGMA table_info({table_name})")
-        existing = [row[1] for row in cursor.fetchall()]
+    cursor.execute(f"PRAGMA table_info({table_name})")
+    existing = [row[1] for row in cursor.fetchall()]
     if existing and col_name not in existing:
         cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
 
@@ -1048,7 +1267,7 @@ def generate_next_customer_code(cursor):
 
 def generate_next_app_id():
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         row = conn.execute(
             "SELECT app_id FROM loan_applications WHERE app_id LIKE 'APP-%' ORDER BY app_id DESC LIMIT 1"
         ).fetchone()
@@ -1067,16 +1286,28 @@ def generate_and_save_schedule(cursor, loan_row):
     loan_amount = float(loan_row["loan_amount"])
     monthly_rate = float(loan_row["interest_rate_monthly"]) / 100.0
     months = int(loan_row["tenor_months"])
-    method = str(loan_row["interest_method"])
+    method = str(loan_row["interest_method"] or "EMI")
 
     cursor.execute("DELETE FROM repayment_schedule WHERE loan_id=?", (loan_id,))
 
-    try:
-        start_date = datetime.strptime(str(loan_row["disbursement_date"]), "%d-%m-%y")
-    except Exception:
-        start_date = datetime.today()
+    raw_first = loan_row.get("first_repayment_date") if hasattr(loan_row, "get") else (
+        loan_row["first_repayment_date"] if "first_repayment_date" in loan_row.keys() else None
+    )
+    first_dt = parse_date_safe(raw_first)
 
-    if "EMI" in method:
+    if first_dt:
+        def get_due_date_str(i):
+            return (first_dt + relativedelta(months=i - 1)).strftime("%Y-%m-%d")
+    else:
+        try:
+            start_date = datetime.strptime(str(loan_row["disbursement_date"]), "%d-%m-%y")
+        except Exception:
+            start_date = datetime.today()
+
+        def get_due_date_str(i):
+            return (start_date + relativedelta(months=i)).strftime("%Y-%m-%d")
+
+    if "EMI" in method.upper():
         emi_raw = (
             loan_amount
             * (monthly_rate * (1 + monthly_rate) ** months)
@@ -1085,7 +1316,7 @@ def generate_and_save_schedule(cursor, loan_row):
         balance = round(loan_amount, 2)
 
         for i in range(1, months + 1):
-            due_date = (start_date + relativedelta(months=i)).strftime("%Y-%m-%d")
+            due_date = get_due_date_str(i)
             interest_amt = round(balance * monthly_rate, 2)
 
             if i < months:
@@ -1110,43 +1341,68 @@ def generate_and_save_schedule(cursor, loan_row):
                 ),
             )
     else:
-        monthly_interest = loan_amount * monthly_rate
+        # Dynamic Bullet: Interest Frequency (1/3/6/12) + Principal Frequency (0/1/3/6/12) + Step %
+        balance = round(loan_amount, 2)
+        accrued_int_bucket = 0.0
+
+        m_int = re.search(r"M(\d+)", method)
+        m_prin = re.search(r"P(\d+)", method)
+        m_pct = re.search(r"PCT([\d.]+)", method)
+
+        int_freq = int(m_int.group(1)) if m_int else (3 if "Q" in method.upper() else 1)
+        prin_freq = int(m_prin.group(1)) if m_prin else 0
+        step_pct = float(m_pct.group(1)) if m_pct else 0.0
+
+        if prin_freq > 0 and step_pct > 0:
+            fixed_prin_step = round(loan_amount * (step_pct / 100.0), 2)
+        elif prin_freq > 0 and months >= prin_freq:
+            prin_installments = months // prin_freq
+            fixed_prin_step = round(loan_amount / prin_installments, 2)
+        else:
+            fixed_prin_step = loan_amount
+
         for i in range(1, months + 1):
-            due_date = (start_date + relativedelta(months=i)).strftime("%Y-%m-%d")
-            interest_amt = monthly_interest
-            if i < months:
-                principal_amt = 0.00
-                total_amt = interest_amt
-                balance = loan_amount
+            due_date = get_due_date_str(i)
+            accrued_int_bucket += round(balance * monthly_rate, 2)
+
+            is_int_due = (i % int_freq == 0) or (i == months)
+            is_prin_due = (i == months) if prin_freq == 0 else ((i % prin_freq == 0) or (i == months))
+
+            interest_amt = round(accrued_int_bucket, 2) if is_int_due else 0.00
+            if is_int_due:
+                accrued_int_bucket = 0.0
+
+            if is_prin_due:
+                principal_amt = round(balance, 2) if i == months else min(fixed_prin_step, balance)
+                balance = round(balance - principal_amt, 2)
             else:
-                principal_amt = loan_amount
-                total_amt = interest_amt + principal_amt
-                balance = 0.00
-            cursor.execute(
-                """
-                INSERT INTO repayment_schedule (
-                    loan_id, loan_ac_no, customer_name, installment_no,
-                    due_date, principal_due, interest_due, total_due, ending_balance, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Unpaid')
-                """,
-                (
-                    loan_id, loan_ac_no, customer_name, i, due_date,
-                    round(principal_amt, 2), round(interest_amt, 2),
-                    round(total_amt, 2), round(balance, 2),
-                ),
-            )
+                principal_amt = 0.00
+
+            if interest_amt > 0 or principal_amt > 0:
+                total_amt = round(principal_amt + interest_amt, 2)
+                cursor.execute(
+                    """
+                    INSERT INTO repayment_schedule (
+                        loan_id, loan_ac_no, customer_name, installment_no,
+                        due_date, principal_due, interest_due, total_due, ending_balance, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Unpaid')
+                    """,
+                    (
+                        loan_id, loan_ac_no, customer_name, i, due_date,
+                        principal_amt, interest_amt, total_amt, balance,
+                    ),
+                )
 
 
 def init_db():
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
-    if not USE_PG:
-        cursor.execute("PRAGMA table_info(customers)")
-        c_cols = [row[1] for row in cursor.fetchall()]
-        if c_cols and "nrc_passport" not in c_cols:
-            backup_name = f"customers_old_{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            cursor.execute(f"ALTER TABLE customers RENAME TO {backup_name}")
+    cursor.execute("PRAGMA table_info(customers)")
+    c_cols = [row[1] for row in cursor.fetchall()]
+    if c_cols and "nrc_passport" not in c_cols:
+        backup_name = f"customers_old_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        cursor.execute(f"ALTER TABLE customers RENAME TO {backup_name}")
 
     cursor.execute(
         """
@@ -1156,6 +1412,8 @@ def init_db():
             aml_cft_checked INTEGER DEFAULT 0,
             kyc_checked INTEGER DEFAULT 0,
             full_name TEXT NOT NULL,
+            full_name_en TEXT,
+            gender TEXT,
             father_name TEXT,
             nrc_passport TEXT NOT NULL,
             dob TEXT,
@@ -1188,6 +1446,8 @@ def init_db():
         )
         """
     )
+    ensure_column(cursor, "customers", "full_name_en", "TEXT")
+    ensure_column(cursor, "customers", "gender", "TEXT")
 
     cursor.execute(
         """
@@ -1305,6 +1565,7 @@ def init_db():
             related_party_flag TEXT DEFAULT 'မရှိ',
             capital_excess_flag TEXT DEFAULT '-',
             disbursement_date TEXT,
+            first_repayment_date TEXT,
             maturity_date TEXT,
             loan_amount REAL,
             interest_rate_monthly REAL,
@@ -1327,17 +1588,20 @@ def init_db():
     ensure_column(cursor, "loans", "related_party_flag", "TEXT DEFAULT 'မရှိ'")
     ensure_column(cursor, "loans", "capital_excess_flag", "TEXT DEFAULT '-'")
     ensure_column(cursor, "loans", "collateral_addr", "TEXT")
+    ensure_column(cursor, "loans", "first_repayment_date", "TEXT")
     ensure_column(cursor, "loans", "dpd_days", "INTEGER DEFAULT 0")
     ensure_column(cursor, "loans", "accrual_status", "TEXT DEFAULT 'ACCRUAL'")
     ensure_column(cursor, "loans", "accrued_interest_bal", "REAL DEFAULT 0")
     ensure_column(cursor, "loans", "suspended_interest_bal", "REAL DEFAULT 0")
+    ensure_column(cursor, "gl_journal_entries", "voucher_no", "TEXT")
+    ensure_column(cursor, "gl_journal_entries", "batch_id", "TEXT")
+    ensure_column(cursor, "coa_master", "opening_balance", "REAL DEFAULT 0.0")
 
-    if not USE_PG:
-        cursor.execute("PRAGMA table_info(repayment_schedule)")
-        sched_cols = [row[1] for row in cursor.fetchall()]
-        if sched_cols and ("contract_no" in sched_cols or "loan_id" not in sched_cols or "principal_due" not in sched_cols):
-            cursor.execute("DROP TABLE IF EXISTS repayment_schedule_old")
-            cursor.execute("ALTER TABLE repayment_schedule RENAME TO repayment_schedule_old")
+    cursor.execute("PRAGMA table_info(repayment_schedule)")
+    sched_cols = [row[1] for row in cursor.fetchall()]
+    if sched_cols and ("contract_no" in sched_cols or "loan_id" not in sched_cols or "principal_due" not in sched_cols):
+        cursor.execute("DROP TABLE IF EXISTS repayment_schedule_old")
+        cursor.execute("ALTER TABLE repayment_schedule RENAME TO repayment_schedule_old")
 
     cursor.execute(
         """
@@ -1486,27 +1750,142 @@ def init_db():
         """
     )
 
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS loan_products (
+            product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_name TEXT NOT NULL,
+            term_label TEXT NOT NULL,
+            prefix TEXT NOT NULL,
+            tenor_months INTEGER NOT NULL,
+            interest_rate_annual REAL NOT NULL,
+            service_pct REAL DEFAULT 1.0,
+            stamp_duty_pct REAL DEFAULT 0.5,
+            doc_fee REAL DEFAULT 5000.0,
+            repayment_method TEXT NOT NULL,
+            interest_freq_months INTEGER DEFAULT 1,
+            principal_freq_months INTEGER DEFAULT 0,
+            has_down_payment INTEGER DEFAULT 0,
+            down_payments_json TEXT DEFAULT '[]',
+            sale_commission_pct REAL DEFAULT 0.0,
+            default_sector TEXT DEFAULT 'အထွေထွေ',
+            default_first_due_day INTEGER DEFAULT 0,
+            is_active INTEGER DEFAULT 1,
+            created_by TEXT,
+            created_at TEXT
+        )
+        """
+    )
+
+    ensure_column(cursor, "loan_products", "principal_step_pct", "REAL DEFAULT 0.0")
+    ensure_column(cursor, "loan_products", "is_hp", "INTEGER DEFAULT 0")
+
+    cur_cnt = cursor.execute("SELECT COUNT(*) FROM loan_products").fetchone()[0]
+    if cur_cnt == 0:
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        seed_rows = []
+        for pname, pcfg in PRODUCT_CONFIG.items():
+            pfx = PRODUCT_PREFIX.get(pname, "LN")
+            sec = get_default_sector_for_product(pname)
+            has_dp = 1 if pcfg.get("has_down_payment") else 0
+            dp_j = json.dumps(pcfg.get("down_payments", []))
+            s_comm = float(pcfg.get("sale_commission_pct", 0.0))
+            def_day = 5 if pname == "Staff Loan" else 0
+            for tlabel, tinfo in pcfg["terms"].items():
+                mths = int(tinfo["months"])
+                rmeth = "EMI" if pcfg["method"] == "EMI" else "BULLET_M1_P0"
+                pfreq = 1 if rmeth == "EMI" else 0
+                seed_rows.append((
+                    pname, tlabel, pfx, mths, float(tinfo["rate"]),
+                    float(tinfo["service_pct"]), STAMP_DUTY_PCT, DOC_FEE,
+                    rmeth, 1, pfreq, has_dp, dp_j, s_comm, sec, def_day, 1, "SYSTEM", now_s
+                ))
+        cursor.executemany(
+            """
+            INSERT INTO loan_products (
+                product_name, term_label, prefix, tenor_months, interest_rate_annual,
+                service_pct, stamp_duty_pct, doc_fee, repayment_method,
+                interest_freq_months, principal_freq_months, has_down_payment,
+                down_payments_json, sale_commission_pct, default_sector,
+                default_first_due_day, is_active, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            seed_rows,
+        )
+
     conn.commit()
     conn.close()
 
 
 init_db()
 
-def load_customers_df():
+
+def load_loan_products_df(active_only: bool = False):
     try:
-        conn = get_db_conn()
-        raw_conn = conn._conn if USE_PG else conn
-        df = pd.read_sql_query("SELECT * FROM customers ORDER BY COALESCE(customer_code, 'Z') ASC, id ASC", raw_conn)
+        conn = sqlite3.connect(DB_PATH)
+        sql = "SELECT * FROM loan_products"
+        if active_only:
+            sql += " WHERE is_active=1"
+        sql += " ORDER BY product_name ASC, tenor_months ASC"
+        df = pd.read_sql_query(sql, conn)
         conn.close()
         return df
-    except Exception as e:
-        st.error(f"Load Customers Error: {e}")
+    except Exception:
+        return pd.DataFrame()
+
+
+def get_dynamic_product_config():
+    df_lp = load_loan_products_df(active_only=True)
+    if df_lp.empty:
+        return PRODUCT_CONFIG, PRODUCT_PREFIX, DEFAULT_PRODUCT_SECTOR
+
+    dyn_cfg = {}
+    dyn_pfx = {}
+    dyn_sec = {}
+    for _, r in df_lp.iterrows():
+        pname = str(r["product_name"])
+        if pname not in dyn_cfg:
+            dyn_cfg[pname] = {
+                "method": str(r["repayment_method"]),
+                "terms": {},
+                "has_down_payment": bool(r["has_down_payment"]),
+                "down_payments": json.loads(r["down_payments_json"] or "[]"),
+                "sale_commission_pct": float(r["sale_commission_pct"] or 0.0),
+                "default_first_due_day": int(r.get("default_first_due_day") or 0),
+            }
+            dyn_pfx[pname] = str(r["prefix"])
+            dyn_sec[pname] = str(r["default_sector"] or "အထွေထွေ")
+
+        dyn_cfg[pname]["terms"][str(r["term_label"])] = {
+            "months": int(r["tenor_months"]),
+            "rate": float(r["interest_rate_annual"]),
+            "service_pct": float(r["service_pct"] or 0.0),
+            "stamp_duty_pct": float(r["stamp_duty_pct"] or 0.5),
+            "doc_fee": float(r["doc_fee"] or 5000.0),
+            "method": str(r["repayment_method"]),
+            "interest_freq": int(r["interest_freq_months"] or 1),
+            "principal_freq": int(r["principal_freq_months"] or 0),
+            "principal_step_pct": float(r["principal_step_pct"] or 0.0) if "principal_step_pct" in r.index else 0.0,
+        }
+    return dyn_cfg, dyn_pfx, dyn_sec
+
+
+PRODUCT_CONFIG, PRODUCT_PREFIX, DEFAULT_PRODUCT_SECTOR = get_dynamic_product_config()
+
+
+def load_customers_df():
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        df = pd.read_sql_query("SELECT * FROM customers ORDER BY COALESCE(customer_code, 'Z') ASC, id ASC", conn)
+        conn.close()
+        return df
+    except Exception:
         return pd.DataFrame()
 
 
 def load_applications_df():
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         df = pd.read_sql_query("SELECT * FROM loan_applications ORDER BY app_id ASC", conn)
         conn.close()
         return df
@@ -1514,58 +1893,29 @@ def load_applications_df():
         return pd.DataFrame()
 
 
-def load_customers_df():
-    try:
-        conn = get_db_conn()
-        raw_conn = conn._conn if USE_PG else conn
-        df = pd.read_sql_query("SELECT * FROM customers ORDER BY COALESCE(customer_code, 'Z') ASC, id ASC", raw_conn)
-        conn.close()
-        return df
-    except Exception as e:
-        st.error(f"Load Customers Error: {e}")
-        return pd.DataFrame()
-
-
-def load_applications_df():
-    try:
-        conn = get_db_conn()
-        raw_conn = conn._conn if USE_PG else conn
-        df = pd.read_sql_query("SELECT * FROM loan_applications ORDER BY app_id ASC", raw_conn)
-        conn.close()
-        return df
-    except Exception as e:
-        st.error(f"Load Applications Error: {e}")
-        return pd.DataFrame()
-
-
 def load_loans_df():
     try:
-        conn = get_db_conn()
-        raw_conn = conn._conn if USE_PG else conn
-        df = pd.read_sql_query("SELECT * FROM loans ORDER BY loan_id ASC", raw_conn)
+        conn = sqlite3.connect(DB_PATH)
+        df = pd.read_sql_query("SELECT * FROM loans ORDER BY loan_id ASC", conn)
         conn.close()
         return df
-    except Exception as e:
-        st.error(f"Load Loans Error: {e}")
+    except Exception:
         return pd.DataFrame()
 
 
 def load_collections_df():
     try:
-        conn = get_db_conn()
-        raw_conn = conn._conn if USE_PG else conn
-        df = pd.read_sql_query("SELECT * FROM collection_entries ORDER BY col_id ASC", raw_conn)
+        conn = sqlite3.connect(DB_PATH)
+        df = pd.read_sql_query("SELECT * FROM collection_entries ORDER BY col_id ASC", conn)
         conn.close()
         return df
-    except Exception as e:
-        st.error(f"Load Collections Error: {e}")
+    except Exception:
         return pd.DataFrame()
-
 
 
 def load_diary_df():
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         df = pd.read_sql_query("SELECT * FROM loan_diary ORDER BY due_date ASC, diary_id DESC", conn)
         conn.close()
         return df
@@ -1575,7 +1925,7 @@ def load_diary_df():
 
 def load_accrued_ledger_df(loan_id: str = ""):
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         if loan_id:
             df = pd.read_sql_query(
                 "SELECT * FROM accrued_income_ledger WHERE loan_id=? ORDER BY trx_date ASC, acc_id ASC",
@@ -1592,7 +1942,7 @@ def load_accrued_ledger_df(loan_id: str = ""):
 
 def load_iis_ledger_df(loan_id: str = ""):
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         if loan_id:
             df = pd.read_sql_query(
                 "SELECT * FROM iis_ledger WHERE loan_id=? ORDER BY trx_date ASC, iis_id ASC",
@@ -1607,9 +1957,190 @@ def load_iis_ledger_df(loan_id: str = ""):
         return pd.DataFrame()
 
 
+def load_coa_df(active_only: bool = False):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        sql = "SELECT * FROM coa_master"
+        if active_only:
+            sql += " WHERE is_active=1"
+        sql += " ORDER BY code ASC"
+        df = pd.read_sql_query(sql, conn)
+        conn.close()
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def generate_next_txn_no(date_str: str, offset: int = 0) -> str:
+    """Auto-generate unique Txn No. in format TXN-YYYYMMDD-0001"""
+    dt_clean = str(date_str).replace("-", "").strip()[:8]
+    if len(dt_clean) != 8 or not dt_clean.isdigit():
+        dt_clean = datetime.today().strftime("%Y%m%d")
+    prefix = f"TXN-{dt_clean}-"
+    max_seq = 0
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        rows = conn.execute(
+            "SELECT voucher_no FROM jv_upload_entries WHERE voucher_no LIKE ?",
+            (prefix + "%",),
+        ).fetchall()
+        conn.close()
+        for (vno,) in rows:
+            s = str(vno or "").strip()
+            if s.startswith(prefix):
+                tail = s[len(prefix):]
+                if tail.isdigit():
+                    max_seq = max(max_seq, int(tail))
+    except Exception:
+        pass
+    return f"{prefix}{max_seq + 1 + offset:04d}"
+
+
+def load_jv_uploads_df(status_filter: str = ""):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        if status_filter:
+            df = pd.read_sql_query(
+                "SELECT * FROM jv_upload_entries WHERE status=? ORDER BY jv_date DESC, jv_id ASC",
+                conn,
+                params=(status_filter,),
+            )
+        else:
+            df = pd.read_sql_query("SELECT * FROM jv_upload_entries ORDER BY jv_id DESC", conn)
+        conn.close()
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def build_financial_summary_df(from_dt=None, to_dt=None) -> pd.DataFrame:
+    df_coa = load_coa_df(active_only=False)
+    df_gl = load_gl_journal_df()
+    if df_coa.empty:
+        return pd.DataFrame()
+
+    opening_map = {}
+    for _, cr in df_coa.iterrows():
+        c_code = str(cr["code"]).strip()
+        ob_v = float(cr.get("opening_balance") or 0.0)
+        ns_v = str(cr.get("normal_side") or "Dr").strip()
+        opening_map[c_code] = ob_v if ns_v == "Dr" else -ob_v
+    period_dr_map = {}
+    period_cr_map = {}
+
+    if not df_gl.empty:
+        for _, gr in df_gl.iterrows():
+            code = str(gr.get("loan_id") or "").strip()
+            # Prefer matching code from dr_account / cr_account prefix if present
+            dr_acc = str(gr.get("dr_account") or "")
+            cr_acc = str(gr.get("cr_account") or "")
+            amt = float(gr.get("amount") or 0.0)
+            g_dt = parse_date_safe(gr.get("je_date"))
+
+            dr_code = dr_acc.split(" ")[0].strip() if dr_acc else ""
+            cr_code = cr_acc.split(" ")[0].strip() if cr_acc else ""
+
+            is_before = bool(from_dt and g_dt and g_dt < from_dt)
+            in_period = (not from_dt or (g_dt and g_dt >= from_dt)) and (not to_dt or (g_dt and g_dt <= to_dt))
+
+            if dr_code:
+                if is_before:
+                    opening_map[dr_code] = opening_map.get(dr_code, 0.0) + amt
+                elif in_period:
+                    period_dr_map[dr_code] = period_dr_map.get(dr_code, 0.0) + amt
+            if cr_code:
+                if is_before:
+                    opening_map[cr_code] = opening_map.get(cr_code, 0.0) - amt
+                elif in_period:
+                    period_cr_map[cr_code] = period_cr_map.get(cr_code, 0.0) + amt
+
+    rows = []
+    for _, cr in df_coa.iterrows():
+        code = str(cr["code"]).strip()
+        ns = str(cr.get("normal_side") or "Dr").strip()
+        op_raw = opening_map.get(code, 0.0)
+        op_bal = round(op_raw if ns == "Dr" else -op_raw, 2)
+        dr_v = round(period_dr_map.get(code, 0.0), 2)
+        cr_v = round(period_cr_map.get(code, 0.0), 2)
+        if ns == "Dr":
+            cl_bal = round(op_bal + dr_v - cr_v, 2)
+        else:
+            cl_bal = round(op_bal + cr_v - dr_v, 2)
+
+        rows.append({
+            "code": code,
+            "ac_group": str(cr["ac_group"]),
+            "ac_type": str(cr["ac_type"]),
+            "statement": str(cr["statement"]),
+            "normal_side": ns,
+            "ac_detail": str(cr["ac_detail"]),
+            "opening_bal": op_bal,
+            "period_dr": dr_v,
+            "period_cr": cr_v,
+            "closing_bal": cl_bal,
+        })
+    return pd.DataFrame(rows)
+
+
+def get_dynamic_coa_summary(from_dt=None, to_dt=None, statement=None, include_zero=True) -> pd.DataFrame:
+    df_sum = build_financial_summary_df(from_dt=from_dt, to_dt=to_dt)
+    if df_sum is None or df_sum.empty:
+        return pd.DataFrame()
+    df_coa = load_coa_df(active_only=True)
+    if not df_coa.empty:
+        active_codes = set(df_coa["code"].astype(str).str.strip())
+        df_sum = df_sum[df_sum["code"].astype(str).str.strip().isin(active_codes)].copy()
+    if statement:
+        df_sum = df_sum[df_sum["statement"] == statement].copy()
+    if not include_zero:
+        mask = (
+            df_sum["opening_bal"].abs().gt(0.005)
+            | df_sum["period_dr"].abs().gt(0.005)
+            | df_sum["period_cr"].abs().gt(0.005)
+            | df_sum["closing_bal"].abs().gt(0.005)
+        )
+        df_sum = df_sum[mask].copy()
+    return df_sum.sort_values(by=["statement", "ac_group", "code"], ascending=[True, True, True]).reset_index(drop=True)
+
+
+def _sort_coa_by_order(df_in: pd.DataFrame, order_list: list) -> pd.DataFrame:
+    if df_in is None or df_in.empty:
+        return pd.DataFrame()
+    rank = {name.strip().lower(): i for i, name in enumerate(order_list)}
+    out = df_in.copy()
+    out["_grp_rank"] = out["ac_group"].map(lambda g: rank.get(str(g).strip().lower(), 999))
+    out = out.sort_values(by=["_grp_rank", "ac_group", "code"], ascending=[True, True, True])
+    return out.drop(columns=["_grp_rank"]).reset_index(drop=True)
+
+
+def suggest_next_coa_code(ac_group: str, statement: str = "BS", normal_side: str = "Dr") -> str:
+    """Suggest the next sequential numeric Account Code for a given A/C Group."""
+    try:
+        df_c = load_coa_df(active_only=False)
+        if not df_c.empty and ac_group and ac_group.strip():
+            sub = df_c[df_c["ac_group"].astype(str).str.strip().str.lower() == ac_group.strip().lower()]
+            nums = []
+            for c_val in sub["code"].dropna():
+                s = str(c_val).strip()
+                if s.isdigit():
+                    nums.append((int(s), len(s)))
+            if nums:
+                max_val, width = max(nums, key=lambda x: x[0])
+                return str(max_val + 1).zfill(width)
+    except Exception:
+        pass
+    if statement == "BS" and normal_side == "Dr":
+        return "19901001"
+    elif statement == "BS" and normal_side == "Cr":
+        return "29901001"
+    elif statement == "PL" and normal_side == "Cr":
+        return "49901001"
+    return "69901001"
+
+
 def load_gl_journal_df():
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         df = pd.read_sql_query("SELECT * FROM gl_journal_entries ORDER BY je_date DESC, je_id DESC", conn)
         conn.close()
         return df
@@ -1619,7 +2150,7 @@ def load_gl_journal_df():
 
 def load_penalty_log_df(loan_id: str = ""):
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         if loan_id:
             df = pd.read_sql_query(
                 "SELECT * FROM penalty_calculation_log WHERE loan_id=? ORDER BY calc_date ASC, pen_id ASC",
@@ -1654,22 +2185,13 @@ def post_gl_entry(cursor, je_date, loan_id, loan_ac_no, event_type, dr_acc, cr_a
 
 
 def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 3.5):
-    """
-    EOD Batch Job (New Logic - v10):
-    1) Accrued Income (Dr): Due Date ကျော်လွန်ပြီး မဆပ်ရသေးသော (Unpaid) အရစ်များ၏ interest_due ကိုသာ
-       Accrued Income Ledger & GL (1-1020 / 4-1010) သို့ တစ်ကြိမ်သာ Dr တင်မည်။
-    2) NPL Trigger (DPD >= 90): မရသေးသော Accrued Interest ကို 4-1010 မှ Reverse လုပ်ပြီး IIS Ledger သို့ ရွှေ့မည်။
-    3) Penalty (3.5% p.a.):
-       - Accrued Income လက်ကျန် (ACCRUED_INT) နှင့် ပျက်ကွက်အရင်း (OVERDUE_PRIN) အပေါ်တွင် သီးခြားစီ တွက်ချက်မည်။
-       - ဘယ် Ledger / GL ထဲမှ မထည့်ဘဲ `penalty_calculation_log` table ထဲတွင်သာ Bill/Log အဖြစ် သိမ်းဆည်းမည်။
-    """
     df_del = build_delinquency_df(as_of_date)
     if df_del.empty:
         return 0, 0, 0.0, 0.0
 
     je_date_str = as_of_date.strftime("%Y-%m-%d")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
 
     processed = 0
@@ -1681,7 +2203,6 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
         lid = str(dr["loan_id"])
         lac = str(dr["loan_ac_no"])
         dpd = int(dr["dpd"])
-        overdue_principal = round(float(dr["overdue_principal"] or 0.0), 2)
 
         row = cur.execute(
             "SELECT accrual_status, accrued_interest_bal, suspended_interest_bal FROM loans WHERE loan_id=?",
@@ -1694,12 +2215,10 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
         acc_bal = round(float(row[1] or 0.0), 2)
         susp_bal = round(float(row[2] or 0.0), 2)
 
-        # Determine exact NPL trigger date based on oldest unpaid due date + 90 days
         oldest_due_str = str(dr["oldest_due"]) if dr["oldest_due"] else ""
         oldest_dt = parse_date_safe(oldest_due_str)
         npl_trigger_dt = (oldest_dt + relativedelta(days=90)) if oldest_dt else None
 
-        # 1) Unpaid installments whose due_date < as_of_date (past 23:59:59 of due date)
         unpaid_ov_insts = cur.execute(
             """
             SELECT installment_no, due_date, interest_due
@@ -1722,7 +2241,6 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
             if already_acc > 0:
                 continue
 
-            # Accrued Income (Dr) always stays in Accrued Income Ledger until customer pays
             acc_bal = round(acc_bal + i_due_amt, 2)
             tot_accrued_dr += i_due_amt
             cur.execute(
@@ -1733,7 +2251,6 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
                 (lid, lac, je_date_str, marker, i_due_amt, acc_bal, f"Unpaid Interest Inst #{inst_no} (Due: {d_date})", user, now_str),
             )
 
-            # Check if THIS installment fell due ON OR AFTER the NPL trigger date (oldest_due + 90 days)
             inst_dt = parse_date_safe(d_date)
             is_inst_npl = (cur_status == "NON_ACCRUAL") or (
                 npl_trigger_dt is not None and inst_dt is not None and inst_dt >= npl_trigger_dt
@@ -1746,7 +2263,6 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
                     i_due_amt, f"Overdue Installment #{inst_no} interest (Due: {d_date})", user,
                 )
             else:
-                # For NPL (accrued on/after day 90): keep Dr in Accrued Income, credit IIS instead of Interest Income
                 susp_bal = round(susp_bal + i_due_amt, 2)
                 post_gl_entry(
                     cur, je_date_str, lid, lac, "NPL_ACCRUAL",
@@ -1761,21 +2277,17 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
                     (lid, lac, je_date_str, marker, i_due_amt, susp_bal, f"NPL Suspended Interest Inst #{inst_no} (Due: {d_date})", user, now_str),
                 )
 
-        # 2) NPL Status Update at Day 90+
-        # Only switch status to NON_ACCRUAL. Do NOT move prior Accrued Income balance into IIS.
         if dpd >= 90 and cur_status == "ACCRUAL":
             cur_status = "NON_ACCRUAL"
             npl_triggered += 1
         elif dpd < 90 and cur_status == "NON_ACCRUAL":
             cur_status = "ACCRUAL"
 
-        # 3) Penalty 3.5% p.a. — DAY-BY-DAY ACCURATE BACKFILL
         if dpd > 0 and penalty_rate_annual > 0 and oldest_dt:
             cur_pen_d = oldest_dt + relativedelta(days=1)
             while cur_pen_d <= as_of_date:
                 pen_d_str = cur_pen_d.strftime("%Y-%m-%d")
 
-                # အဲဒီနေ့ (pen_d_str) အထိ Due ကျော်ပြီးသား Unpaid အရစ်များ၏ အတိုး/အရင်း ကိုသာ ပေါင်းမည်
                 day_ov_row = cur.execute(
                     """
                     SELECT COALESCE(SUM(interest_due), 0), COALESCE(SUM(principal_due), 0)
@@ -1787,7 +2299,6 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
                 day_int_base = round(float(day_ov_row[0] or 0.0), 2)
                 day_prin_base = round(float(day_ov_row[1] or 0.0), 2)
 
-                # 3a) Penalty on Accrued Interest as of pen_d_str
                 if day_int_base > 0:
                     dup_int_pen = cur.execute(
                         "SELECT COUNT(*) FROM penalty_calculation_log WHERE loan_id=? AND calc_date=? AND base_type='ACCRUED_INT'",
@@ -1807,7 +2318,6 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
                         )
                         tot_penalty_log += pen_int_amt
 
-                # 3b) Penalty on Overdue Principal as of pen_d_str
                 if day_prin_base > 0:
                     dup_prin_pen = cur.execute(
                         "SELECT COUNT(*) FROM penalty_calculation_log WHERE loan_id=? AND calc_date=? AND base_type='OVERDUE_PRIN'",
@@ -1829,7 +2339,6 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
 
                 cur_pen_d = cur_pen_d + relativedelta(days=1)
 
-
         cur.execute(
             """
             UPDATE loans
@@ -1846,9 +2355,8 @@ def run_eod_accrual_and_iis(as_of_date, user: str, penalty_rate_annual: float = 
 
 
 def auto_run_eod_catchup(penalty_rate_annual: float = 3.5):
-    """App ဖွင့်တိုင်း/ရက်ကျော်တိုင်း EOD မ run ရသေးသော ရက်များကို အလိုအလျောက် တန်းပို့ပေးရန်"""
     today_d = datetime.today().date()
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH)
     row = conn.execute(
         "SELECT setting_value FROM system_settings WHERE setting_key='last_eod_date'"
     ).fetchone()
@@ -1869,7 +2377,7 @@ def auto_run_eod_catchup(penalty_rate_annual: float = 3.5):
         cur_d = cur_d + relativedelta(days=1)
         ran_days += 1
 
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH)
     conn.execute(
         "INSERT OR REPLACE INTO system_settings (setting_key, setting_value) VALUES ('last_eod_date', ?)",
         (today_d.strftime("%Y-%m-%d"),),
@@ -1880,7 +2388,6 @@ def auto_run_eod_catchup(penalty_rate_annual: float = 3.5):
 
 
 def build_master_diary_alerts(as_of_date) -> pd.DataFrame:
-    """loans table က maturity_date နဲ့ loan_diary table က Insurance/Partial/License အားလုံးကို ပေါင်းစုတွက်ချက်ပေးရန်"""
     rows = []
 
     df_loans = load_loans_df()
@@ -1944,7 +2451,7 @@ def build_master_diary_alerts(as_of_date) -> pd.DataFrame:
 
 def load_pending_counts():
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         c_p = int(cur.execute("SELECT COUNT(*) FROM customers WHERE status='Pending'").fetchone()[0])
         a_p = int(cur.execute("SELECT COUNT(*) FROM loan_applications WHERE status='Pending'").fetchone()[0])
@@ -1952,15 +2459,16 @@ def load_pending_counts():
         ce_p = int(cur.execute("SELECT COUNT(*) FROM customer_edit_requests WHERE status='Pending'").fetchone()[0])
         ale_p = int(cur.execute("SELECT COUNT(*) FROM app_loan_edit_requests WHERE status='Pending'").fetchone()[0])
         col_p = int(cur.execute("SELECT COUNT(*) FROM collection_entries WHERE status='Pending'").fetchone()[0])
+        jv_p = int(cur.execute("SELECT COUNT(*) FROM jv_upload_entries WHERE status='Pending'").fetchone()[0])
         conn.close()
-        return c_p, ce_p, a_p, l_p, ale_p, col_p
+        return c_p, ce_p, a_p, l_p, ale_p, col_p, jv_p
     except Exception:
-        return 0, 0, 0, 0, 0, 0
+        return 0, 0, 0, 0, 0, 0, 0
 
 
 def generate_next_loan_id():
     try:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         row = conn.execute(
             "SELECT loan_id FROM loans WHERE loan_id LIKE 'L-%' ORDER BY loan_id DESC LIMIT 1"
         ).fetchone()
@@ -2096,7 +2604,7 @@ def build_delinquency_df(as_of_date) -> pd.DataFrame:
             if pd.notna(cr.get("customer_code")):
                 phone_map[str(cr["customer_code"])] = str(cr.get("phone_mobile") or "-")
 
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH)
     df_sched_all = pd.read_sql_query("SELECT * FROM repayment_schedule ORDER BY loan_id ASC, installment_no ASC", conn)
     conn.close()
 
@@ -2207,7 +2715,6 @@ def build_annex_reports(as_of_date, divisor: float = 1_000_000.0):
     df_apps = load_applications_df()
     app_meta = {str(r["app_id"]): r.to_dict() for _, r in df_apps.iterrows()} if not df_apps.empty else {}
 
-    # As of Date အထိ Approved Collection များသာ ယူမည်
     df_col = load_collections_df()
     approved_col = df_col[df_col["status"] == "Approved"].copy() if not df_col.empty else pd.DataFrame()
     if not approved_col.empty:
@@ -2404,8 +2911,228 @@ def render_cbm_print_button(
     components.html(print_html, height=56)
 
 
+def _fmt_dash(val: float) -> str:
+    v = float(val or 0.0)
+    return "-" if abs(v) < 0.005 else f"{v:,.2f}"
+
+
+def _build_excel_download_bytes(sheets: dict) -> tuple:
+    """Build an .xlsx workbook bytes from {sheet_name: DataFrame}; fallback to CSV if openpyxl is unavailable."""
+    try:
+        import io
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+
+        wb = openpyxl.Workbook()
+        first = True
+        thin = Side(style="thin", color="94A3B8")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        hdr_fill = PatternFill("solid", fgColor="9BBB59")
+        tot_fill = PatternFill("solid", fgColor="C4D79B")
+        grp_fill = PatternFill("solid", fgColor="F1F5F9")
+
+        for sname, df_s in sheets.items():
+            if df_s is None or df_s.empty:
+                continue
+            ws = wb.active if first else wb.create_sheet(title=str(sname)[:31])
+            if first:
+                ws.title = str(sname)[:31]
+                first = False
+
+            headers = list(df_s.columns)
+            ws.append(headers)
+            for col_idx in range(1, len(headers) + 1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.font = Font(bold=True, color="0F172A")
+                cell.fill = hdr_fill
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.border = border
+
+            for _, r in df_s.iterrows():
+                row_vals = [("" if pd.isna(v) else v) for v in r]
+                ws.append(row_vals)
+                r_idx = ws.max_row
+                first_txt = str(row_vals[0] or "").strip().lower()
+                is_tot = first_txt.startswith("total") or "စုစုပေါင်း" in first_txt
+                is_grp = (not is_tot) and (len(row_vals) >= 2) and (str(row_vals[1] or "") == "") and (str(row_vals[2] or "") == "")
+                for c_idx in range(1, len(headers) + 1):
+                    cell = ws.cell(row=r_idx, column=c_idx)
+                    cell.border = border
+                    if isinstance(cell.value, (int, float)):
+                        cell.number_format = "#,##0.00"
+                        cell.alignment = Alignment(horizontal="right", vertical="center")
+                    else:
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+                    if is_tot:
+                        cell.fill = tot_fill
+                        cell.font = Font(bold=True, color="991B1B")
+                    elif is_grp:
+                        cell.fill = grp_fill
+                        cell.font = Font(bold=True, color="0F172A")
+
+            for col in ws.columns:
+                max_len = max((len(str(c.value or "")) for c in col), default=10)
+                ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 4, 14), 52)
+
+        if first:
+            ws = wb.active
+            ws.title = "Empty"
+            ws.append(["No data"])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"
+    except Exception:
+        parts = []
+        for sname, df_s in sheets.items():
+            if df_s is not None and not df_s.empty:
+                parts.append(f"### {sname}\n" + df_s.to_csv(index=False))
+        csv_txt = "\n".join(parts) if parts else "No data"
+        return csv_txt.encode("utf-8-sig"), "text/csv", ".csv"
+
+
+def _render_fs_print_button(title: str, subtitle: str, body_html: str, btn_label: str = "🖨️ Print Format (A4)", page_size: str = "A4 portrait", extra_css: str = ""):
+    safe_key = hashlib.md5(f"{title}_{subtitle}_{len(body_html)}".encode("utf-8")).hexdigest()[:10]
+    default_css = """
+        body { font-family:'Pyidaungsu','Segoe UI',Calibri,Arial,sans-serif; color:#0f172a; font-size:10.5px; margin:0; padding:6px; }
+        .hdr, .title-box { text-align:center; margin-bottom:6px; }
+        .hdr h2, .hdr h3, .title-box h3 { margin:0; font-size:14.5px; font-weight:800; letter-spacing:0.3px; }
+        .hdr p, .title-box p { margin:2px 0; font-size:11.5px; font-weight:700; }
+        .period-lbl { text-align:right; font-weight:700; font-size:10.5px; margin-bottom:3px; }
+        .sub { font-size:10.5px; color:#334155; }
+        table { width:100%; border-collapse:collapse; margin-bottom:10px; }
+        thead { display: table-header-group; }
+        tr { break-inside: avoid; page-break-inside: avoid; }
+        th, td { border:1px solid #94a3b8; padding:3px 6px; vertical-align:middle; }
+        th { background:#b4c6e7; font-weight:700; text-align:center; }
+        table.date-box { width:230px; margin:0 0 8px auto; }
+        table.date-box td.dlbl { background:#b4c6e7; font-weight:700; }
+        table.date-box td.dval { text-align:center; }
+        tr.sec-hdr td { background:#e2e8f0; font-weight:800; }
+        tr.sec-hdr td.unit { text-align:right; font-size:10px; }
+        tr.grp-row td, td.grp { font-weight:700; background:#f8fafc; }
+        tr.tot-row td, .tot td { font-weight:800; background:#b4c6e7; border-top:2px solid #0f172a; }
+        table.check-box { width:340px; margin:10px auto 0 auto; }
+        table.check-box td { font-weight:700; }
+        table.check-box td.clbl { background:#f1f5f9; }
+        table.check-box td.cval { text-align:right; background:#dbeafe; }
+        table.summary { width:320px; margin:12px auto 0 auto; }
+        table.summary td.lbl { background:#f1f5f9; font-weight:700; }
+        table.summary td.val { text-align:right; background:#b4c6e7; font-weight:700; }
+        table.pnl th { background:#9bbb59; color:#0f172a; }
+        tr.grp-red td.txt, td.red { color:#b91c1c; font-weight:700; }
+        tr.tot-grn td { background:#c4d79b; font-weight:800; }
+        td.indent { padding-left:18px; }
+        td.ctr, .ctr { text-align:center; }
+        td.num, .num { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+        .sig { width:100%; margin-top:24px; border:none; }
+        .sig td { border:none; text-align:center; width:50%; font-weight:700; }
+    """
+    html = f"""
+    <button onclick="printFs_{safe_key}()" style="background:#6b0f1a; color:#fff; border:none; padding:9px 20px; border-radius:8px; font-size:14px; font-weight:600; cursor:pointer; margin-top:6px;">
+        {btn_label}
+    </button>
+    <script>
+    function printFs_{safe_key}() {{
+        var w = window.open('', '_blank', 'width=1140,height=780');
+        w.document.write(`<!DOCTYPE html><html><head><title>{title}</title>
+        <style>
+            @page {{ size: {page_size}; margin: 9mm; }}
+            {default_css}
+            {extra_css}
+            @media print {{
+                * {{ -webkit-print-color-adjust:exact !important; print-color-adjust:exact !important; }}
+                body {{ padding:0; }}
+            }}
+        </style></head><body>
+        {body_html}
+        <table class="sig"><tr><td>Prepared By</td><td>Approved By</td></tr></table>
+        </body></html>`);
+        w.document.close();
+        w.focus();
+        setTimeout(function() {{ w.print(); }}, 400);
+    }}
+    </script>
+    """
+    components.html(html, height=58)
+
+
+def build_subsidiary_ledger_df(
+    account_detail: str,
+    from_dt=None,
+    to_dt=None,
+    opening_bal: float = 0.0,
+    account_code: str = "",
+    normal_side: str = "Dr",
+) -> pd.DataFrame:
+    df_gl = load_gl_journal_df()
+    bal = round(float(opening_bal or 0.0), 2)
+    ns = str(normal_side or "Dr").strip()
+    target_detail = str(account_detail or "").strip().lower()
+    target_code = str(account_code or "").strip()
+
+    sub_rows = []
+    if not df_gl.empty:
+        for _, gr in df_gl.iterrows():
+            dr_acc = str(gr.get("dr_account") or "")
+            cr_acc = str(gr.get("cr_account") or "")
+            loan_id_code = str(gr.get("loan_id") or "").strip()
+            amt = round(float(gr.get("amount") or 0.0), 2)
+            g_dt = parse_date_safe(gr.get("je_date"))
+
+            dr_code = dr_acc.split(" ")[0].strip() if dr_acc else ""
+            cr_code = cr_acc.split(" ")[0].strip() if cr_acc else ""
+
+            hit_dr = False
+            hit_cr = False
+            if target_code:
+                if dr_code == target_code:
+                    hit_dr = True
+                if cr_code == target_code:
+                    hit_cr = True
+            if not hit_dr and not hit_cr and target_detail:
+                if target_detail in dr_acc.lower():
+                    hit_dr = True
+                if target_detail in cr_acc.lower():
+                    hit_cr = True
+
+            if not hit_dr and not hit_cr:
+                continue
+
+            dr_v = amt if hit_dr else 0.0
+            cr_v = amt if hit_cr else 0.0
+            delta = (dr_v - cr_v) if ns == "Dr" else (cr_v - dr_v)
+
+            if from_dt and g_dt and g_dt < from_dt:
+                bal = round(bal + delta, 2)
+                continue
+            if to_dt and g_dt and g_dt > to_dt:
+                continue
+
+            sub_rows.append((g_dt or datetime.min.date(), int(gr.get("je_id") or 0), dr_v, cr_v, delta, {
+                "Date": g_dt.strftime("%d-%m-%Y") if g_dt else str(gr.get("je_date") or ""),
+                "Particular": str(gr.get("narration") or gr.get("event_type") or ""),
+                "Dr": f"{dr_v:,.2f}" if dr_v > 0 else "",
+                "Cr": f"{cr_v:,.2f}" if cr_v > 0 else "",
+            }))
+
+    rows = [{
+        "Date": "",
+        "Particular": "Opening Balance",
+        "Dr": "",
+        "Cr": "",
+        "Balance": f"{bal:,.2f}",
+    }]
+
+    sub_rows.sort(key=lambda x: (x[0], x[1]))
+    for _, _, dr_v, cr_v, delta, r_dict in sub_rows:
+        bal = round(bal + delta, 2)
+        r_dict["Balance"] = f"{bal:,.2f}"
+        rows.append(r_dict)
+
+    return pd.DataFrame(rows)
+
 def render_collection_eslip(col_row):
-    """Approved Collection Entry အတွက် Viber/Telegram ပို့ရန် (သို့) Print/PDF ထုတ်ရန် Official E-Slip"""
     col_id = int(col_row["col_id"])
     slip_no = f"TMF-REC-{col_id:06d}"
     trx_date = str(col_row.get("trx_date") or "-")
@@ -2523,7 +3250,7 @@ with st.sidebar:
 
     nav_btn("📊 Overview", "📊 Overview")
 
-    if IS_MAKER:
+    if CURRENT_ROLE in ["maker", "checker", "auditor", "admin"]:
         with st.expander("👤 CIF Management (Entry / Edit)", expanded=True):
             nav_btn("➕ Customer Registration", "👤 Customer Registration (CIF)")
             nav_btn("✏️ Edit Customer (CIF)", "✏️ Edit Customer (CIF)")
@@ -2536,14 +3263,18 @@ with st.sidebar:
         with st.expander("💳 Collections (Entry)", expanded=True):
             nav_btn("➕ Collection Entry", "💳 Collection Entry")
 
-    if IS_CHECKER:
-        cnt_c, cnt_e, cnt_a, cnt_l, cnt_ale, cnt_col = load_pending_counts()
-        tot_pending_chk = cnt_c + cnt_e + cnt_a + cnt_l + cnt_ale + cnt_col
+    if CURRENT_ROLE in ["checker", "finance_checker", "admin"]:
+        cnt_c, cnt_e, cnt_a, cnt_l, cnt_ale, cnt_col, cnt_jv = load_pending_counts()
+        tot_pending_chk = cnt_c + cnt_e + cnt_a + cnt_l + cnt_ale + cnt_col + cnt_jv
         with st.expander("🛡️ Checker & Admin", expanded=True):
             nav_btn("🛡️ Checker Queue", "🛡️ Checker Queue", badge=tot_pending_chk)
-            nav_btn("👤 User Management", "👤 User Management")
-            nav_btn("⚙️ EOD & IIS GL Ledger", "⚙️ EOD & IIS GL Ledger")
-            if not USE_PG:
+            if CURRENT_ROLE in ["checker", "admin"]:
+                nav_btn("⚙️ Loan Product Setup", "⚙️ Loan Product Setup")
+            if IS_ADMIN:
+                nav_btn("👤 User Management", "👤 User Management")
+            if CURRENT_ROLE in ["finance_checker", "admin"]:
+                nav_btn("⚙️ EOD & IIS GL Ledger", "⚙️ EOD & IIS GL Ledger")
+            if IS_ADMIN:
                 backup_bytes = create_sqlite_backup_bytes()
                 backup_name = f"tmf_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"
                 st.download_button(
@@ -2555,43 +3286,81 @@ with st.sidebar:
                     use_container_width=True,
                 )
 
-    with st.expander("🛠️ Tools", expanded=False):
-        nav_btn("📅 Repayment Schedule", "📅 Repayment Schedule")
-        nav_btn("🧮 Loan Calculator", "🧮 Loan Calculator")
+    if CURRENT_ROLE in ["maker", "checker", "auditor", "admin"]:
+        with st.expander("🛠️ Tools", expanded=False):
+            nav_btn("📅 Repayment Schedule", "📅 Repayment Schedule")
+            nav_btn("🧮 Loan Calculator", "🧮 Loan Calculator")
 
-    with st.expander("📑 Reports & Lists", expanded=True):
-        nav_btn("👥 Customer List (CIF)", "👥 Customer List (CIF)")
-        nav_btn("📋 Loan Application List", "📋 Loan Application List")
-        nav_btn("📃 Loan Approved List", "📃 Loan Approved List")
-        nav_btn("🧾 Customer Ledger", "🧾 Customer Ledger")
-        nav_btn("📒 Ledger Listing", "📒 Ledger Listing")
-        nav_btn("📞 Collection Follow-up List", "📞 Collection Follow-up List")
-        nav_btn("📅 Loan Diary & Alerts", "📅 Loan Diary & Alerts")
-        nav_btn("📊 Loan Classification / Aging", "📊 Loan Classification / Aging")
-        nav_btn("📜 Audit Trail", "📜 Audit Trail")
-        nav_btn("📑 Reports Summary", "📑 Reports")
+        with st.expander("📑 Reports & Lists", expanded=True):
+            nav_btn("👥 Customer List (CIF)", "👥 Customer List (CIF)")
+            nav_btn("📋 Loan Application List", "📋 Loan Application List")
+            nav_btn("📃 Loan Approved List", "📃 Loan Approved List")
+            nav_btn("🧾 Customer Ledger", "🧾 Customer Ledger")
+            nav_btn("📒 Ledger Listing", "📒 Ledger Listing")
+            nav_btn("📞 Collection Follow-up List", "📞 Collection Follow-up List")
+            nav_btn("💵 Collection Received List", "💵 Collection Received List")
+            nav_btn("📅 Loan Diary & Alerts", "📅 Loan Diary & Alerts")
+            nav_btn("📊 Loan Classification / Aging", "📊 Loan Classification / Aging")
+            nav_btn("📜 Audit Trail", "📜 Audit Trail")
+            nav_btn("📑 Reports Summary", "📑 Reports")
 
-    with st.expander("🏛️ CBM Reports", expanded=True):
-        nav_btn("🏭 Sector-wise Loan Portfolio", "🏛️ Sector-wise Loan Portfolio")
-        nav_btn("🏠 Collateral-wise Loan Portfolio", "🏛️ Collateral-wise Loan Portfolio")
-        nav_btn("📋 Loan Portfolio Register", "🏛️ Loan Portfolio Register")
+        with st.expander("🏛️ CBM Reports", expanded=True):
+            nav_btn("🏭 Sector-wise Loan Portfolio", "🏛️ Sector-wise Loan Portfolio")
+            nav_btn("🏠 Collateral-wise Loan Portfolio", "🏛️ Collateral-wise Loan Portfolio")
+            nav_btn("📋 Loan Portfolio Register", "🏛️ Loan Portfolio Register")
+
+    if CAN_VIEW_FINANCE:
+        with st.expander("💰 Finance & Accounting (COA / JV / FS)", expanded=True):
+            nav_btn("🏦 COA Management", "🏦 COA Management")
+            nav_btn("📤 JV Entry", "📤 JV CSV Upload")
+            nav_btn("📘 Subsidiary Ledger", "📘 Subsidiary Ledger")
+            nav_btn("📗 General Ledger (Detail)", "📗 General Ledger (Detail)")
+            nav_btn("⚖️ Trial Balance", "⚖️ Trial Balance")
+            nav_btn("📉 SOPL (P&L)", "📉 SOPL (P&L)")
+            nav_btn("🏛️ SOFP (Balance Sheet)", "🏛️ SOFP (Balance Sheet)")
+            nav_btn("📊 Balance Sheet (Report)", "📊 Balance Sheet (Report)")
 
     nav_btn("🔑 Change Password", "🔑 Change Password")
 
     st.divider()
-    role_map = {"maker": "Maker (Staff)", "checker": "Checker (Manager)", "admin": "Admin (Maker & Checker)"}
+    role_map = {
+        "maker": "Loan Maker (Staff)",
+        "finance_maker": "Finance Maker (Acct Staff)",
+        "checker": "Loan Checker (Manager)",
+        "finance_checker": "Finance Checker (Chief Acct)",
+        "auditor": "Auditor (Read-Only)",
+        "admin": "System Admin",
+    }
     st.caption(f"User: **{CURRENT_USER}**  \nRole: **{role_map.get(CURRENT_ROLE, CURRENT_ROLE)}**")
     if st.button("Logout (ထွက်မည်)", key="sidebar_logout_btn", use_container_width=True):
+        try:
+            _conn_lo = sqlite3.connect(DB_PATH, timeout=30.0)
+            _conn_lo.execute(
+                "UPDATE users SET active_session_token=NULL WHERE username=? AND active_session_token=?",
+                (CURRENT_USER, st.session_state.get("auth_token") or st.query_params.get("t", "")),
+            )
+            _conn_lo.commit()
+            _conn_lo.close()
+        except Exception:
+            pass
         log_audit(CURRENT_USER, CURRENT_ROLE, "LOGOUT", "User", CURRENT_USER, "User logged out")
         st.session_state["logged_in"] = False
         st.session_state["current_user"] = ""
         st.session_state["current_role"] = ""
+        st.session_state.pop("auth_token", None)
         st.query_params.clear()
         st.rerun()
 
 menu = st.session_state["menu"]
 
-# Auto-EOD Catch-Up: App ဖွင့်တိုင်း မ-run ရသေးသော ရက်များကို အလိုအလျောက် တန်းပို့ပေးမည်
+if IS_AUDITOR:
+    st.info("🔍 Read-Only Audit Mode: `auditor` role ဖြင့် ကြည့်ရှုခြင်းနှင့် Report/Export သာ ရရှိပါသည် (Entry / Edit / Delete / Approve ပိတ်ထားပါသည်)။")
+
+_allowed_roles = MENU_ROLE_MAP.get(menu, set(VALID_ROLES))
+if CURRENT_ROLE not in _allowed_roles:
+    st.error(f"⛔ Access Denied: `{CURRENT_ROLE}` role သည် **{menu}** ကို အသုံးပြုခွင့် မရှိပါ။")
+    st.stop()
+
 try:
     _auto_days = auto_run_eod_catchup(penalty_rate_annual=3.5)
     if _auto_days > 0:
@@ -2608,7 +3377,7 @@ def render_overview_realtime():
     df_cust = load_customers_df()
     df_apps = load_applications_df()
     df_loans = load_loans_df()
-    pending_cif, pending_edits_c, pending_apps, pending_loans, pending_edits_al, pending_col = load_pending_counts()
+    pending_cif, pending_edits_c, pending_apps, pending_loans, pending_edits_al, pending_col, pending_jv = load_pending_counts()
     pending_edits = pending_edits_c + pending_edits_al
     total_pending = pending_cif + pending_edits + pending_apps + pending_loans + pending_col
 
@@ -2714,31 +3483,60 @@ def render_overview_realtime():
         if df_ac.empty:
             st.info("Approved CIF မရှိသေးပါ။")
         else:
-            cols = [c for c in ["customer_code", "full_name", "nrc_passport", "phone_mobile", "job_type", "created_by", "approved_by"] if c in df_ac.columns]
+            cols = [c for c in ["customer_code", "full_name", "full_name_en", "gender", "nrc_passport", "phone_mobile", "job_type", "created_by", "approved_by"] if c in df_ac.columns]
             st.dataframe(df_ac[cols], use_container_width=True, hide_index=True)
 
     elif active_tab == "Pending Approvals":
-        st.markdown("### Pending Approvals (စစ်ဆေးရန် စောင့်ဆိုင်းဆဲ)")
+        st.markdown("### Pending Approvals (စစ်ဆေးရန် စောင့်ဆိုင်းဆဲ အားလုံး)")
         p1, p2, p3 = st.columns(3)
         with p1:
-            st.markdown("##### Pending CIF")
+            st.markdown(f"##### Pending CIF ({pending_cif})")
             df_pc = df_cust[df_cust["status"] == "Pending"] if not df_cust.empty else pd.DataFrame()
             if not df_pc.empty:
                 st.dataframe(df_pc[["full_name", "nrc_passport", "created_by"]], use_container_width=True, hide_index=True)
             else:
                 st.info("မရှိပါ")
         with p2:
-            st.markdown("##### Pending Applications")
+            st.markdown(f"##### Pending Applications ({pending_apps})")
             df_pa = df_apps[df_apps["status"] == "Pending"] if not df_apps.empty else pd.DataFrame()
             if not df_pa.empty:
                 st.dataframe(format_amounts_df(df_pa[["app_id", "applicant_name", "req_loan_product", "req_loan_amount"]]), use_container_width=True, hide_index=True)
             else:
                 st.info("မရှိပါ")
         with p3:
-            st.markdown("##### Pending Loans")
+            st.markdown(f"##### Pending Loans ({pending_loans})")
             df_pl = df_loans[df_loans["status"] == "Pending"] if not df_loans.empty else pd.DataFrame()
             if not df_pl.empty:
                 st.dataframe(format_amounts_df(df_pl[["loan_id", "customer_name", "loan_product", "loan_amount"]]), use_container_width=True, hide_index=True)
+            else:
+                st.info("မရှိပါ")
+
+        st.write("")
+        p4, p5, p6 = st.columns(3)
+        with p4:
+            st.markdown(f"##### Pending CIF Edits ({pending_edits_c})")
+            conn = sqlite3.connect(DB_PATH)
+            df_pce = pd.read_sql_query("SELECT request_id, customer_code, customer_name, requested_by FROM customer_edit_requests WHERE status='Pending' ORDER BY request_id DESC", conn)
+            conn.close()
+            if not df_pce.empty:
+                st.dataframe(df_pce, use_container_width=True, hide_index=True)
+            else:
+                st.info("မရှိပါ")
+        with p5:
+            st.markdown(f"##### Pending App/Loan Edits ({pending_edits_al})")
+            conn = sqlite3.connect(DB_PATH)
+            df_pale = pd.read_sql_query("SELECT request_id, entity_type, entity_id, entity_label, requested_by FROM app_loan_edit_requests WHERE status='Pending' ORDER BY request_id DESC", conn)
+            conn.close()
+            if not df_pale.empty:
+                st.dataframe(df_pale, use_container_width=True, hide_index=True)
+            else:
+                st.info("မရှိပါ")
+        with p6:
+            st.markdown(f"##### Pending Collections ({pending_col})")
+            df_col_all = load_collections_df()
+            df_pcol = df_col_all[df_col_all["status"] == "Pending"] if not df_col_all.empty else pd.DataFrame()
+            if not df_pcol.empty:
+                st.dataframe(format_amounts_df(df_pcol[["col_id", "loan_ac_no", "customer_name", "cr_principal", "cr_interest", "created_by"]]), use_container_width=True, hide_index=True)
             else:
                 st.info("မရှိပါ")
 
@@ -2772,7 +3570,7 @@ def render_overview_realtime():
         if approved_loans_df.empty:
             st.info("ခွင့်ပြုပြီးသား ချေးငွေစာရင်း မရှိသေးပါ။")
         else:
-            cols = [c for c in ["loan_id", "app_id", "loan_ac_no", "customer_id", "customer_name", "loan_product", "disbursement_date", "maturity_date", "loan_amount", "created_by", "approved_by"] if c in approved_loans_df.columns]
+            cols = [c for c in ["loan_id", "app_id", "loan_ac_no", "customer_id", "customer_name", "loan_product", "disbursement_date", "first_repayment_date", "maturity_date", "loan_amount", "created_by", "approved_by"] if c in approved_loans_df.columns]
             st.dataframe(format_amounts_df(approved_loans_df[cols]), use_container_width=True, hide_index=True)
 
     elif active_tab == "Total Disbursed":
@@ -2789,22 +3587,23 @@ def render_overview_realtime():
 
 
 # ---------------------------------------------------------
-# Real-Time Auto-Refresh Fragment: Checker Queue (With Count Badges & Inline Audit)
+# Real-Time Auto-Refresh Fragment: Checker Queue
 # ---------------------------------------------------------
 @st.fragment(run_every=15)
 def render_checker_queue_realtime():
-    cnt_c, cnt_e, cnt_a, cnt_l, cnt_ale, cnt_col = load_pending_counts()
+    cnt_c, cnt_e, cnt_a, cnt_l, cnt_ale, cnt_col, cnt_jv = load_pending_counts()
 
     def tab_lbl(name: str, count: int) -> str:
         return f"🔴 {name} ({count})" if count > 0 else f"{name} (0)"
 
-    tab_c, tab_e, tab_a, tab_l, tab_ale, tab_col = st.tabs([
+    tab_c, tab_e, tab_a, tab_l, tab_ale, tab_col, tab_jv = st.tabs([
         tab_lbl("CIF", cnt_c),
         tab_lbl("CIF Edits", cnt_e),
         tab_lbl("Loan Applications", cnt_a),
         tab_lbl("Loan Approvals", cnt_l),
         tab_lbl("App/Loan Edits", cnt_ale),
         tab_lbl("Collections", cnt_col),
+        tab_lbl("JV Uploads", cnt_jv),
     ])
 
     with tab_c:
@@ -2816,7 +3615,7 @@ def render_checker_queue_realtime():
             for _, row in pending_c.iterrows():
                 cid = int(row["id"])
                 with st.container(border=True):
-                    st.markdown(f"**Pending CIF | {row['full_name']}** — `{row['nrc_passport']}` | Maker: **{row.get('created_by', '-')}**")
+                    st.markdown(f"**Pending CIF | {row['full_name']}** ({row.get('full_name_en') or '-'}) — `{row['nrc_passport']}` | Maker: **{row.get('created_by', '-')}**")
                     with st.expander("🔍 View Full CIF Details (Read-Only)"):
                         items = [
                             {"Field": CIF_FIELD_LABELS.get(c, c), "Value": ("စစ်ဆေးပြီး ✅" if str(row[c]) == "1" else "မစစ်ဆေးရသေး") if c in ["aml_cft_checked", "kyc_checked"] else ("-" if pd.isna(row[c]) or str(row[c]).strip() == "" else str(row[c]))}
@@ -2828,7 +3627,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve CIF", key=f"capp_{cid}", type="primary", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             cur = conn.cursor()
                             nrc_norm = normalize_nrc(str(row["nrc_passport"]))
                             cur.execute(
@@ -2856,7 +3655,7 @@ def render_checker_queue_realtime():
                                 st.rerun()
                     with b2:
                         if st.button("❌ Reject CIF", key=f"crej_{cid}", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             conn.execute(
                                 "UPDATE customers SET status=?, customer_code=NULL, approved_by=?, approved_at=?, checker_remark=? WHERE id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, cid),
@@ -2867,7 +3666,7 @@ def render_checker_queue_realtime():
                             st.rerun()
 
     with tab_e:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         df_edits = pd.read_sql_query("SELECT * FROM customer_edit_requests WHERE status='Pending' ORDER BY request_id DESC", conn)
         conn.close()
         if df_edits.empty:
@@ -2876,39 +3675,55 @@ def render_checker_queue_realtime():
             for _, erow in df_edits.iterrows():
                 req_id = int(erow["request_id"])
                 changes = json.loads(erow["changes_json"])
+                ccode_sync = str(erow["customer_code"])
                 with st.container(border=True):
-                    st.markdown(f"**Edit #{req_id} | {erow['customer_code']} - {erow['customer_name']}**")
+                    st.markdown(f"**Edit #{req_id} | {ccode_sync} - {erow['customer_name']}**")
                     st.caption(f"Reason: **{erow['edit_reason']}** | Maker: **{erow['requested_by']}**")
                     diff = [{"Field": CIF_FIELD_LABELS.get(k, k), "Old": v["old"] or "-", "New": v["new"] or "-"} for k, v in changes.items()]
                     st.dataframe(pd.DataFrame(diff), use_container_width=True, hide_index=True)
-                    render_entity_audit_trail("CIF", str(erow["customer_code"]), f"📜 {erow['customer_code']} Audit History")
+                    render_entity_audit_trail("CIF", ccode_sync, f"📜 {ccode_sync} Audit History")
                     remark = st.text_input("Checker Remark", key=f"erem_{req_id}")
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Edit", key=f"eapp_{req_id}", type="primary", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             cur = conn.cursor()
                             for col_name, vals in changes.items():
                                 val_save = int(vals["new"]) if col_name in ["aml_cft_checked", "kyc_checked"] else vals["new"]
                                 cur.execute(f"UPDATE customers SET {col_name}=? WHERE id=?", (val_save, int(erow["customer_id"])))
+
+                            # full_name ပြောင်းသွားပါက သက်ဆိုင်ရာ Table အားလုံးသို့ Auto-Sync လုပ်မည် (ဦး/ဒေါ် ပြုတ်/ပြင်ခြင်း ညီစေရန်)
+                            if "full_name" in changes:
+                                new_name = str(changes["full_name"]["new"]).strip()
+                                cur.execute("UPDATE loan_applications SET applicant_name=? WHERE applicant_code=?", (new_name, ccode_sync))
+                                cur.execute("UPDATE loan_applications SET co_applicant_name=? WHERE co_applicant_code=?", (new_name, ccode_sync))
+                                cur.execute("UPDATE loan_applications SET g1_name=? WHERE g1_code=?", (new_name, ccode_sync))
+                                cur.execute("UPDATE loan_applications SET g2_name=? WHERE g2_code=?", (new_name, ccode_sync))
+                                cur.execute("UPDATE loans SET customer_name=? WHERE customer_id=?", (new_name, ccode_sync))
+                                cur.execute("UPDATE collection_entries SET customer_name=? WHERE customer_id=?", (new_name, ccode_sync))
+                                l_ids = [r[0] for r in cur.execute("SELECT loan_id FROM loans WHERE customer_id=?", (ccode_sync,)).fetchall()]
+                                for lid_s in l_ids:
+                                    cur.execute("UPDATE repayment_schedule SET customer_name=? WHERE loan_id=?", (new_name, lid_s))
+                                    cur.execute("UPDATE loan_diary SET customer_name=? WHERE loan_id=?", (new_name, lid_s))
+
                             cur.execute(
                                 "UPDATE customer_edit_requests SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE request_id=?",
                                 ("Approved", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, req_id),
                             )
                             conn.commit()
                             conn.close()
-                            log_audit(CURRENT_USER, CURRENT_ROLE, "APPROVE_CIF_EDIT", "CIF", str(erow["customer_code"]), f"Changes: {erow['changes_json']} | Remark: {remark}")
+                            log_audit(CURRENT_USER, CURRENT_ROLE, "APPROVE_CIF_EDIT", "CIF", ccode_sync, f"Changes: {erow['changes_json']} | Auto-Synced Name | Remark: {remark}")
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject Edit", key=f"erej_{req_id}", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             conn.execute(
                                 "UPDATE customer_edit_requests SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE request_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, req_id),
                             )
                             conn.commit()
                             conn.close()
-                            log_audit(CURRENT_USER, CURRENT_ROLE, "REJECT_CIF_EDIT", "CIF", str(erow["customer_code"]), f"Remark: {remark}")
+                            log_audit(CURRENT_USER, CURRENT_ROLE, "REJECT_CIF_EDIT", "CIF", ccode_sync, f"Remark: {remark}")
                             st.rerun()
 
     with tab_a:
@@ -2929,7 +3744,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve App", key=f"aapp_{aid}", type="primary", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             conn.execute(
                                 "UPDATE loan_applications SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE app_id=?",
                                 ("Approved", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, aid),
@@ -2940,7 +3755,7 @@ def render_checker_queue_realtime():
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject App", key=f"arej_{aid}", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             conn.execute(
                                 "UPDATE loan_applications SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE app_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, aid),
@@ -2968,7 +3783,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Loan", key=f"lapp_{lid}", type="primary", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             cur = conn.cursor()
                             cur.execute(
                                 "UPDATE loans SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE loan_id=?",
@@ -2981,7 +3796,7 @@ def render_checker_queue_realtime():
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject Loan", key=f"lrej_{lid}", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             conn.execute(
                                 "UPDATE loans SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE loan_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, lid),
@@ -2992,7 +3807,7 @@ def render_checker_queue_realtime():
                             st.rerun()
 
     with tab_ale:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         df_ale = pd.read_sql_query("SELECT * FROM app_loan_edit_requests WHERE status='Pending' ORDER BY request_id DESC", conn)
         conn.close()
         if df_ale.empty:
@@ -3014,7 +3829,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Edit", key=f"aleapp_{req_id}", type="primary", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             cur = conn.cursor()
                             tbl = "loan_applications" if etype == "LoanApplication" else "loans"
                             pk = "app_id" if etype == "LoanApplication" else "loan_id"
@@ -3037,7 +3852,7 @@ def render_checker_queue_realtime():
                                             (changes[app_col]["new"], eid),
                                         )
 
-                            if etype == "Loan" and any(k in changes for k in ["loan_amount", "interest_rate_monthly", "tenor_months", "disbursement_date"]):
+                            if etype == "Loan" and any(k in changes for k in ["loan_amount", "interest_rate_monthly", "tenor_months", "disbursement_date", "first_repayment_date"]):
                                 lrow_df = pd.read_sql_query("SELECT * FROM loans WHERE loan_id=?", conn, params=(eid,))
                                 if not lrow_df.empty:
                                     generate_and_save_schedule(cur, lrow_df.iloc[0])
@@ -3052,7 +3867,7 @@ def render_checker_queue_realtime():
 
                     with b2:
                         if st.button("❌ Reject Edit", key=f"alerej_{req_id}", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             conn.execute(
                                 "UPDATE app_loan_edit_requests SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE request_id=?",
                                 ("Rejected", CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M"), remark, req_id),
@@ -3089,7 +3904,7 @@ def render_checker_queue_realtime():
                     b1, b2, _ = st.columns([1, 1, 4])
                     with b1:
                         if st.button("✅ Approve Collection", key=f"colapp_{col_id}", type="primary", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             cur = conn.cursor()
                             now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
                             cur.execute(
@@ -3153,7 +3968,7 @@ def render_checker_queue_realtime():
                             st.rerun()
                     with b2:
                         if st.button("❌ Reject Collection", key=f"colrej_{col_id}", use_container_width=True):
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
                             conn.execute(
                                 "UPDATE collection_entries SET status=?, approved_by=?, approved_at=?, checker_remark=? WHERE col_id=?",
@@ -3165,8 +3980,87 @@ def render_checker_queue_realtime():
                             st.rerun()
 
 
+    with tab_jv:
+        df_jv_p = load_jv_uploads_df("Pending")
+        if df_jv_p.empty:
+            st.info("စစ်ဆေးရန် JV CSV Upload (Pending) မရှိပါ။")
+        else:
+            for b_id, grp in df_jv_p.groupby("batch_id", sort=False):
+                tot_dr_b = round(float(grp["dr_amount"].sum()), 2)
+                tot_cr_b = round(float(grp["cr_amount"].sum()), 2)
+                is_bal = abs(tot_dr_b - tot_cr_b) < 0.01
+                with st.container(border=True):
+                    st.markdown(
+                        f"**Batch `{b_id}`** | Rows: **{len(grp)}** | "
+                        f"Total Dr: **{tot_dr_b:,.2f}** | Total Cr: **{tot_cr_b:,.2f}** | "
+                        f"{'Balanced ✅' if is_bal else 'Unbalanced ⚠️'}"
+                    )
+                    st.dataframe(
+                        grp[["jv_id", "voucher_no", "jv_date", "account_code", "account_name", "dr_amount", "cr_amount", "narration", "uploaded_by"]],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    jv_rem = st.text_input("Checker Remark", key=f"jvrem_{b_id}")
+                    jb1, jb2, _ = st.columns([1, 1, 4])
+                    with jb1:
+                        if st.button("✅ Approve & Post JV Batch", key=f"jvapp_{b_id}", type="primary", disabled=(not is_bal), use_container_width=True):
+                            conn = sqlite3.connect(DB_PATH)
+                            cur = conn.cursor()
+                            now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
+                            for _, jr in grp.iterrows():
+                                acc_code = str(jr["account_code"]).strip()
+                                acc_name = str(jr["account_name"] or "").strip()
+                                acc_lbl = f"{acc_code} {acc_name}".strip()
+                                dr_v = round(float(jr["dr_amount"] or 0.0), 2)
+                                cr_v = round(float(jr["cr_amount"] or 0.0), 2)
+                                je_dt = str(jr["jv_date"])
+                                v_no = str(jr["voucher_no"])
+                                narr = f"[{v_no}] {jr['narration'] or ''}".strip()
+                                if dr_v > 0:
+                                    cur.execute(
+                                        """
+                                        INSERT INTO gl_journal_entries (
+                                            je_date, loan_id, loan_ac_no, event_type, voucher_no, batch_id,
+                                            dr_account, cr_account, amount, narration, created_by, created_at
+                                        ) VALUES (?, ?, ?, 'JV_UPLOAD', ?, ?, ?, '', ?, ?, ?, ?)
+                                        """,
+                                        (je_dt, acc_code, v_no, v_no, str(b_id), acc_lbl, dr_v, narr, CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                                    )
+                                if cr_v > 0:
+                                    cur.execute(
+                                        """
+                                        INSERT INTO gl_journal_entries (
+                                            je_date, loan_id, loan_ac_no, event_type, voucher_no, batch_id,
+                                            dr_account, cr_account, amount, narration, created_by, created_at
+                                        ) VALUES (?, ?, ?, 'JV_UPLOAD', ?, ?, '', ?, ?, ?, ?, ?)
+                                        """,
+                                        (je_dt, acc_code, v_no, v_no, str(b_id), acc_lbl, cr_v, narr, CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                                    )
+                            cur.execute(
+                                "UPDATE jv_upload_entries SET status='Approved', approved_by=?, approved_at=?, checker_remark=? WHERE batch_id=? AND status='Pending'",
+                                (CURRENT_USER, now_s, jv_rem, b_id),
+                            )
+                            conn.commit()
+                            conn.close()
+                            log_audit(CURRENT_USER, CURRENT_ROLE, "APPROVE_JV_BATCH", "JV", str(b_id), f"Posted {len(grp)} lines | Dr={tot_dr_b:,.2f} Cr={tot_cr_b:,.2f}")
+                            st.success(f"JV Batch `{b_id}` ကို GL Journal ထဲ Post ပြီးပါပြီ။")
+                            st.rerun()
+                    with jb2:
+                        if st.button("❌ Reject JV Batch", key=f"jvrej_{b_id}", use_container_width=True):
+                            conn = sqlite3.connect(DB_PATH)
+                            now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
+                            conn.execute(
+                                "UPDATE jv_upload_entries SET status='Rejected', approved_by=?, approved_at=?, checker_remark=? WHERE batch_id=? AND status='Pending'",
+                                (CURRENT_USER, now_s, jv_rem, b_id),
+                            )
+                            conn.commit()
+                            conn.close()
+                            log_audit(CURRENT_USER, CURRENT_ROLE, "REJECT_JV_BATCH", "JV", str(b_id), f"Remark: {jv_rem}")
+                            st.rerun()
+
+
 # ---------------------------------------------------------
-# PAGE: Overview Dashboard (Auto-refresh every 15s)
+# PAGE: Overview Dashboard
 # ---------------------------------------------------------
 if menu == "📊 Overview":
     st.title("Overview")
@@ -3174,9 +4068,12 @@ if menu == "📊 Overview":
 
 
 # ---------------------------------------------------------
-# PAGE: Customer Registration (CIF) - Real-Time NRC Check + Inline Audit Trail
+# PAGE: Customer Registration (CIF)
 # ---------------------------------------------------------
 elif menu == "👤 Customer Registration (CIF)":
+    if IS_AUDITOR:
+        st.warning("⛔ Read-Only Auditor: CIF အသစ် ထည့်သွင်းခွင့် မရှိပါ။")
+        st.stop()
     st.title("Customer Registration (CIF)")
     st.caption("လျှောက်ထားသူ၊ ပူးတွဲလျှောက်ထားသူနှင့် အာမခံသူ တစ်ဦးချင်းစီကို တစ်ကြိမ်တည်း မှတ်ပုံတင်ပြီး Customer ID ထုတ်ယူပါ။")
 
@@ -3190,7 +4087,7 @@ elif menu == "👤 Customer Registration (CIF)":
     dup_nrc = None
 
     if nrc_norm:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         cur.execute(
             "SELECT customer_code, full_name, nrc_passport, status FROM customers WHERE status != 'Rejected'"
@@ -3219,9 +4116,11 @@ elif menu == "👤 Customer Registration (CIF)":
         st.markdown("#### ၁။ ကိုယ်ရေးကိုယ်တာ အခြေခံအချက်အလက်များ (Personal Information)")
         c1, c2 = st.columns(2)
         with c1:
-            full_name = st.text_input("အမည်အပြည့်အစုံ (မှတ်ပုံတင်/ပတ်စ်ပို့ပါအတိုင်း) *")
+            full_name = st.text_input("အမည်အပြည့်အစုံ (မြန်မာ) — ဦး/ဒေါ် မပါဘဲ ရေးနိုင်သည် *")
+            gender = st.radio("ကျား / မ (Gender) *", GENDER_OPTIONS, horizontal=True)
             marital_status = st.selectbox("အိမ်ထောင် ရှိ / မရှိ", ["Single", "Married"])
         with c2:
+            full_name_en = st.text_input("အမည်အပြည့်အစုံ (English) *")
             father_name = st.text_input("အဖအမည်")
             dob = st.text_input("မွေးသက္ကရာဇ် (DD/MM/YYYY)")
 
@@ -3263,28 +4162,28 @@ elif menu == "👤 Customer Registration (CIF)":
         submit_cif = st.form_submit_button(
             "Submit CIF for Approval (Pending အဖြစ် သိမ်းမည်)",
             type="primary",
-            disabled=(dup_nrc is not None),
+            disabled=(dup_nrc is not None) or IS_AUDITOR,
         )
 
         if submit_cif:
             if not full_name.strip() or not nrc_clean:
-                st.warning("ကျေးဇူးပြု၍ 'အမည်အပြည့်အစုံ' နှင့် 'NRC/Passport' ကို မဖြစ်မနေ ဖြည့်ပါ။")
+                st.warning("ကျေးဇူးပြု၍ 'အမည်အပြည့်အစုံ (မြန်မာ)' နှင့် 'NRC/Passport' ကို မဖြစ်မနေ ဖြည့်ပါ။")
             else:
                 try:
-                    conn = get_db_conn()
+                    conn = sqlite3.connect(DB_PATH)
                     cur = conn.cursor()
                     cur.execute(
                         """
                         INSERT INTO customers (
-                            aml_cft_checked, kyc_checked, full_name, father_name, nrc_passport,
+                            aml_cft_checked, kyc_checked, full_name, full_name_en, gender, father_name, nrc_passport,
                             dob, marital_status, phone_mobile, phone_viber, email,
                             house_type, current_addr, permanent_addr, job_type,
                             emp_type, emp_name, emp_office_addr, emp_position, emp_dept, emp_service_years, emp_salary,
                             biz_name, biz_type, biz_license, biz_years, biz_staff_count, biz_annual_profit,
                             status, created_by
-                        ) VALUES (""" + ", ".join(["?"] * 29) + ")",
+                        ) VALUES (""" + ", ".join(["?"] * 31) + ")",
                         (
-                            int(aml_cft), int(kyc), full_name.strip(), father_name.strip(), nrc_clean,
+                            int(aml_cft), int(kyc), full_name.strip(), full_name_en.strip(), gender, father_name.strip(), nrc_clean,
                             dob.strip(), marital_status, phone_mobile.strip(), phone_viber.strip(), email.strip(),
                             house_type, current_addr.strip(), permanent_addr.strip(), job_type,
                             emp_type, emp_name.strip(), emp_office_addr.strip(), emp_position.strip(), emp_dept.strip(), emp_service_years.strip(), emp_salary.strip(),
@@ -3295,7 +4194,7 @@ elif menu == "👤 Customer Registration (CIF)":
                     new_id = cur.lastrowid
                     conn.commit()
                     conn.close()
-                    log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_CIF", "CIF", str(new_id), f"Submitted CIF for {full_name.strip()} ({nrc_clean})")
+                    log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_CIF", "CIF", str(new_id), f"Submitted CIF for {full_name.strip()} / {full_name_en.strip()} ({nrc_clean})")
                     st.success(f"'{full_name.strip()}' ၏ CIF အချက်အလက်ကို **Pending** အဖြစ် သိမ်းဆည်းပြီးပါပြီ။")
                 except Exception as e:
                     conn.close()
@@ -3306,9 +4205,12 @@ elif menu == "👤 Customer Registration (CIF)":
 
 
 # ---------------------------------------------------------
-# PAGE: Edit Approved Customer (CIF) + Inline Audit Trail
+# PAGE: Edit Approved Customer (CIF) + Admin/Checker Safe Delete
 # ---------------------------------------------------------
 elif menu == "✏️ Edit Customer (CIF)":
+    if IS_AUDITOR:
+        st.warning("⛔ Read-Only Auditor: CIF ပြင်ဆင်/ဖျက်သိမ်းခွင့် မရှိပါ။")
+        st.stop()
     st.title("Edit Approved Customer (CIF)")
     df_cust = load_customers_df()
     approved_cust = df_cust[df_cust["status"] == "Approved"] if not df_cust.empty else pd.DataFrame()
@@ -3342,6 +4244,9 @@ elif menu == "✏️ Edit Customer (CIF)":
                         cur_val = "" if pd.isna(row[col_name]) else str(row[col_name])
                         if col_name in ["aml_cft_checked", "kyc_checked"]:
                             new_values[col_name] = "1" if st.checkbox(label_mm, value=(str(cur_val) == "1"), key=f"ed_{cid}_{col_name}") else "0"
+                        elif col_name == "gender":
+                            g_idx = GENDER_OPTIONS.index(cur_val) if cur_val in GENDER_OPTIONS else 0
+                            new_values[col_name] = st.selectbox(label_mm, GENDER_OPTIONS, index=g_idx, key=f"ed_{cid}_{col_name}")
                         else:
                             new_values[col_name] = st.text_input(label_mm, value=cur_val, key=f"ed_{cid}_{col_name}")
             if st.form_submit_button("Submit Edit for Approval", type="primary"):
@@ -3357,7 +4262,7 @@ elif menu == "✏️ Edit Customer (CIF)":
                     st.warning("ဘာအချက်အလက်မှ မပြောင်းလဲရသေးပါ။")
                 else:
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    conn = get_db_conn()
+                    conn = sqlite3.connect(DB_PATH)
                     conn.execute(
                         """
                         INSERT INTO customer_edit_requests (
@@ -3372,13 +4277,40 @@ elif menu == "✏️ Edit Customer (CIF)":
                     log_audit(CURRENT_USER, CURRENT_ROLE, "REQUEST_CIF_EDIT", "CIF", ccode, f"Reason: {edit_reason.strip()} | Changes: {json.dumps(changes, ensure_ascii=False)}")
                     st.success(f"**{ccode}** အတွက် ပြင်ဆင်ချက် **{len(changes)}** ခုကို Manager ထံ တင်ပြပြီးပါပြီ။")
 
+        if CAN_LOAN_APPROVE:
+            with st.expander("🗑️ Delete This Approved CIF (Loan Checker / Admin Only)", expanded=False):
+                st.warning("ဤ Customer ID ဖြင့် Loan Application / Loan ဖွင့်ထားခြင်း မရှိမှသာ ဖျက်လို့ရပါမည်။")
+                del_reason_c = st.text_input("ဖျက်ရသည့် အကြောင်းအရင်း (Delete Reason) *", key=f"del_cif_r_{cid}")
+                if st.button("🗑️ Confirm Delete CIF", key=f"del_cif_btn_{cid}", type="secondary"):
+                    if not del_reason_c.strip():
+                        st.warning("ဖျက်ရသည့် အကြောင်းအရင်းကို မဖြစ်မနေ ဖြည့်ပါ။")
+                    else:
+                        conn = sqlite3.connect(DB_PATH)
+                        used_app = conn.execute(
+                            "SELECT COUNT(*) FROM loan_applications WHERE applicant_code=? OR co_applicant_code=? OR g1_code=? OR g2_code=?",
+                            (ccode, ccode, ccode, ccode),
+                        ).fetchone()[0]
+                        if used_app > 0:
+                            conn.close()
+                            st.error(f"ဤ `{ccode}` ကို Loan Application ({used_app} ခု) တွင် သုံးထားလို့ ဖျက်လို့ မရပါ။")
+                        else:
+                            conn.execute("DELETE FROM customers WHERE id=?", (cid,))
+                            conn.commit()
+                            conn.close()
+                            log_audit(CURRENT_USER, CURRENT_ROLE, "DELETE_APPROVED_CIF", "CIF", ccode, f"Deleted {row['full_name']} | Reason: {del_reason_c.strip()}")
+                            st.success(f"`{ccode}` ({row['full_name']}) ကို ဖျက်ပြီးပါပြီ။")
+                            st.rerun()
+
         render_entity_audit_trail("CIF", ccode, f"📜 Audit Trail for {ccode}")
 
 
 # ---------------------------------------------------------
-# PAGE: Loan Application (Create + Edit/Delete Pending + Inline Audit Trail)
+# PAGE: Loan Application (With Duplicate Loan Alert & Rate/Method Info)
 # ---------------------------------------------------------
 elif menu == "📝 Loan Application":
+    if IS_AUDITOR:
+        st.warning("⛔ Read-Only Auditor: Loan Application ထည့်သွင်း/ပြင်ဆင်/ဖျက်သိမ်းခွင့် မရှိပါ။")
+        st.stop()
     st.title("Loan Application")
     tab_new, tab_manage = st.tabs(["➕ New Loan Application", "✏️ Manage / Edit / Delete Pending"])
 
@@ -3418,6 +4350,58 @@ elif menu == "📝 Loan Application":
                         "Term / Tenor *",
                         list(PRODUCT_CONFIG[req_product]["terms"].keys()),
                         key=f"la_term_{req_product}",
+                    )
+
+                # Loan Product & Term ရွေးတာနဲ့ အတိုးနှုန်းနှင့် တွက်ချက်မှု Method ကို ချက်ချင်းပြပေးမည်
+                sel_p_cfg = PRODUCT_CONFIG[req_product]
+                sel_t_info = sel_p_cfg["terms"][req_term]
+                sel_ann_rate = float(sel_t_info["rate"])
+                sel_mon_rate = sel_ann_rate / 12.0
+                sel_method = str(sel_t_info.get("method") or sel_p_cfg.get("method") or "EMI")
+                st.info(
+                    f"📊 **အတိုးနှုန်း (Interest Rate):** `{sel_ann_rate:.2f}% / နှစ်` (`{sel_mon_rate:.2f}% / လ`)  |  "
+                    f"**တွက်ချက်မှုပုံစံ (Method):** `{sel_method}`  |  "
+                    f"**Service Fee:** `{float(sel_t_info.get('service_pct', 0.0)):.2f}%`"
+                )
+
+                # အမျိုးအစားတူ ချေးငွေတစ်ခု အကျေမဆပ်ရသေးဘဲ ထပ်သွင်းမိပါက Alert ပြပေးမည်
+                chk_app_code, chk_app_name = cif_map[sel_applicant]
+                df_loans_chk = load_loans_df()
+                df_apps_chk = load_applications_df()
+                dup_msgs = []
+                if not df_loans_chk.empty:
+                    same_cust_loans = df_loans_chk[
+                        (df_loans_chk["customer_id"] == chk_app_code)
+                        & (df_loans_chk["status"].isin(["Pending", "Approved"]))
+                        & (df_loans_chk["loan_product"].astype(str).str.startswith(req_product))
+                    ]
+                    if not same_cust_loans.empty:
+                        df_del_chk = build_delinquency_df(datetime.today().date())
+                        for _, sl in same_cust_loans.iterrows():
+                            sl_lid = str(sl["loan_id"])
+                            if sl["status"] == "Pending":
+                                dup_msgs.append(f"Loan **`{sl_lid}`** (Pending Approval)")
+                            else:
+                                os_val = float(sl["loan_amount"] or 0.0)
+                                if not df_del_chk.empty:
+                                    m_del = df_del_chk[df_del_chk["loan_id"] == sl_lid]
+                                    if not m_del.empty:
+                                        os_val = float(m_del.iloc[0]["principal_os"] or 0.0)
+                                if os_val > 0:
+                                    dup_msgs.append(f"Loan **`{sl_lid}`** (`{sl['loan_ac_no']}`) — လက်ကျန်အရင်း: **`{os_val:,.2f} MMK`**")
+                if not df_apps_chk.empty:
+                    same_cust_apps = df_apps_chk[
+                        (df_apps_chk["applicant_code"] == chk_app_code)
+                        & (df_apps_chk["req_loan_product"] == req_product)
+                        & (df_apps_chk["status"] == "Pending")
+                    ]
+                    for _, sa in same_cust_apps.iterrows():
+                        dup_msgs.append(f"Application **`{sa['app_id']}`** (Pending)")
+
+                if dup_msgs:
+                    st.warning(
+                        f"⚠️ **Duplicate Loan Alert:** **{chk_app_name} (`{chk_app_code}`)** တွင် အမျိုးအစားတူ **{req_product}** "
+                        f"အကျေမဆပ်ရသေးသော / Pending ဖြစ်နေသော စာရင်းရှိပါသည် — " + " | ".join(dup_msgs)
                     )
 
                 def_sector = get_default_sector_for_product(req_product)
@@ -3477,7 +4461,7 @@ elif menu == "📝 Loan Application":
                     if req_amount <= 0:
                         st.warning("ချေးငွေပမာဏကို 0 ထက် ကြီးအောင် ထည့်ပါ။")
                     else:
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute(
                             """
                             INSERT INTO loan_applications (
@@ -3563,7 +4547,7 @@ elif menu == "📝 Loan Application":
                 eb1, eb2 = st.columns(2)
                 with eb1:
                     if st.button("💾 Save Changes (ပြင်ဆင်မှု သိမ်းမည်)", type="primary", use_container_width=True, key=f"ea_save_{eid}"):
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute(
                             """
                             UPDATE loan_applications
@@ -3580,7 +4564,7 @@ elif menu == "📝 Loan Application":
                         st.rerun()
                 with eb2:
                     if st.button("🗑️ Delete This Pending Application", use_container_width=True, key=f"ea_del_{eid}"):
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute("DELETE FROM loan_applications WHERE app_id=? AND status='Pending'", (eid,))
                         conn.commit()
                         conn.close()
@@ -3597,6 +4581,9 @@ elif menu == "📝 Loan Application":
 # PAGE: Loan Approval & Disbursement
 # ---------------------------------------------------------
 elif menu == "✅ Loan Approval":
+    if IS_AUDITOR:
+        st.warning("⛔ Read-Only Auditor: Loan Approval ထည့်သွင်း/ပြင်ဆင်/ဖျက်သိမ်းခွင့် မရှိပါ။")
+        st.stop()
     st.title("Loan Approval & Disbursement")
     df_apps = load_applications_df()
     df_loans = load_loans_df()
@@ -3656,9 +4643,27 @@ elif menu == "✅ Loan Approval":
 
                 c3, c4 = st.columns(2)
                 with c3:
-                    approve_date = st.date_input("Approval Date", value=datetime.today())
+                    approve_date = st.date_input("Approval Date", value=datetime.today(), format="DD/MM/YYYY")
                 with c4:
-                    disb_date = st.date_input("Disbursement Date", value=datetime.today())
+                    disb_date = st.date_input("Disbursement Date", value=datetime.today(), format="DD/MM/YYYY")
+
+                def_day = int(p_cfg.get("default_first_due_day") or 0)
+                use_custom_first_due = st.checkbox(
+                    "ချွင်းချက် - စဆပ်ရမည့်ရက် (First Repayment Date) သီးသန့်သတ်မှတ်မည် (ဥပမာ - လဆန်း ၅ ရက်)",
+                    value=(def_day > 0 or sel_product == "Staff Loan"),
+                    key="use_custom_first_due",
+                )
+                if use_custom_first_due:
+                    target_day = def_day if def_day > 0 else 5
+                    default_first = (disb_date + relativedelta(months=1)).replace(day=min(target_day, 28))
+                    first_repay_date = st.date_input(
+                        "First Repayment Date (ပထမဆုံး စဆပ်ရမည့်ရက်) *",
+                        value=default_first,
+                        key="first_repay_date", format="DD/MM/YYYY")
+                    first_repay_str = first_repay_date.strftime("%d-%m-%y")
+                else:
+                    first_repay_date = None
+                    first_repay_str = ""
 
                 loan_amount = st.number_input("Approved Loan Amount (MMK) *", min_value=0.0, value=float(app_row["req_loan_amount"] or 0.0), step=100000.0, format="%.2f")
                 c5, c6 = st.columns(2)
@@ -3676,7 +4681,7 @@ elif menu == "✅ Loan Approval":
                         ins_chk = st.checkbox("Insurance (အာမခံ) ပါရှိသည်", value=True, key="la_ins_chk")
                         if ins_chk:
                             ins_ref = st.text_input("Policy No.", key="la_ins_ref")
-                            ins_exp = st.date_input("Insurance Expiry Date *", value=disb_date + relativedelta(years=1), key="la_ins_exp")
+                            ins_exp = st.date_input("Insurance Expiry Date *", value=disb_date + relativedelta(years=1), key="la_ins_exp", format="DD/MM/YYYY")
                             ins_amt = st.number_input("Sum Insured (MMK)", min_value=0.0, value=0.0, step=100000.0, format="%.2f", key="la_ins_amt")
                         else:
                             ins_ref, ins_exp, ins_amt = "", None, 0.0
@@ -3684,22 +4689,25 @@ elif menu == "✅ Loan Approval":
                         lic_chk = st.checkbox("ဂရန် / လိုင်စင် / ကညန သက်တမ်း မှတ်မည်", value=False, key="la_lic_chk")
                         if lic_chk:
                             lic_ref = st.text_input("Grant / License / Vehicle No.", key="la_lic_ref")
-                            lic_exp = st.date_input("Expiry Date *", value=disb_date + relativedelta(years=1), key="la_lic_exp")
+                            lic_exp = st.date_input("Expiry Date *", value=disb_date + relativedelta(years=1), key="la_lic_exp", format="DD/MM/YYYY")
                         else:
                             lic_ref, lic_exp = "", None
                     with dc3:
                         part_chk = st.checkbox("အရစ်ကျ / Partial ခွဲဆပ်ရက် မှတ်မည်", value=False, key="la_part_chk")
                         if part_chk:
                             part_title = st.text_input("ခေါင်းစဉ်", value="1st Partial Repayment", key="la_part_title")
-                            part_due = st.date_input("ပေးသွင်းရမည့်ရက် *", value=disb_date + relativedelta(months=3), key="la_part_due")
+                            part_due = st.date_input("ပေးသွင်းရမည့်ရက် *", value=disb_date + relativedelta(months=3), key="la_part_due", format="DD/MM/YYYY")
                             part_amt = st.number_input("Partial Amount (MMK)", min_value=0.0, value=0.0, step=100000.0, format="%.2f", key="la_part_amt")
                         else:
                             part_title, part_due, part_amt = "", None, 0.0
 
                 tenor_months = t_info["months"]
                 monthly_rate_pct = round(t_info["rate"] / 12.0, 2)
-                interest_method = "EMI (Reducing)" if p_cfg["method"] == "EMI" else "Bullet (Monthly Interest)"
-                maturity_date = disb_date + relativedelta(months=tenor_months)
+                interest_method = str(t_info.get("method") or p_cfg.get("method") or "EMI")
+                if first_repay_date:
+                    maturity_date = first_repay_date + relativedelta(months=tenor_months - 1)
+                else:
+                    maturity_date = disb_date + relativedelta(months=tenor_months)
                 next_loan_id = generate_next_loan_id()
                 next_ac_no = generate_next_loan_ac_no(sel_product, tenor_months)
                 product_display = f"{sel_product} ({sel_term.split(' (')[0]})"
@@ -3712,6 +4720,7 @@ elif menu == "✅ Loan Approval":
 
         with col_summary:
             st.markdown("#### Approval Summary")
+            first_due_disp = first_repay_date.strftime("%d-%m-%Y") if first_repay_date else (disb_date + relativedelta(months=1)).strftime("%d-%m-%Y")
             st.markdown(
                 f"""
                 <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:16px 20px; font-size:14px; line-height:1.85;">
@@ -3721,6 +4730,7 @@ elif menu == "✅ Loan Approval":
                         <tr><td style="color:#64748b;">Customer</td><td style="text-align:right; font-weight:600;">{cust_name} ({cust_id})</td></tr>
                         <tr><td style="color:#64748b;">Product</td><td style="text-align:right; font-weight:600;">{product_display}</td></tr>
                         <tr><td style="color:#64748b;">Sector (ပူးတွဲ-၁)</td><td style="text-align:right; font-weight:600;">{sel_sector}</td></tr>
+                        <tr style="background:#fef3c7;"><td style="color:#92400e; font-weight:600;">First Repayment Date</td><td style="text-align:right; color:#92400e; font-weight:700;">{first_due_disp}</td></tr>
                         <tr style="background:#fef2f2;"><td style="color:#991b1b; font-weight:600;">Maturity Date</td><td style="text-align:right; color:#991b1b; font-weight:700;">{maturity_date.strftime('%d-%m-%Y')}</td></tr>
                         <tr><td style="color:#64748b;">Amount</td><td style="text-align:right; font-weight:700;">{loan_amount:,.2f} MMK</td></tr>
                         <tr><td style="color:#64748b;">Monthly Rate</td><td style="text-align:right;">{monthly_rate_pct:.2f}% / month</td></tr>
@@ -3732,21 +4742,21 @@ elif menu == "✅ Loan Approval":
             )
 
         if save_btn and loan_amount > 0:
-            conn = get_db_conn()
+            conn = sqlite3.connect(DB_PATH)
             conn.execute(
                 """
                 INSERT INTO loans (
                     loan_id, app_id, loan_ac_no, approve_date, customer_id, customer_name,
                     loan_product, sector_mmcb, msme_category, related_party_flag, capital_excess_flag,
-                    disbursement_date, maturity_date, loan_amount,
+                    disbursement_date, first_repayment_date, maturity_date, loan_amount,
                     interest_rate_monthly, tenor_months, interest_method,
                     collateral_type, collateral_desc, collateral_addr, status, created_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     next_loan_id, app_row["app_id"], next_ac_no, approve_date.strftime("%d-%b-%y"),
                     cust_id, cust_name, product_display, sel_sector, sel_msme, sel_rel, sel_cap.strip(),
-                    disb_date.strftime("%d-%m-%y"), maturity_date.strftime("%d-%m-%y"),
+                    disb_date.strftime("%d-%m-%y"), first_repay_str, maturity_date.strftime("%d-%m-%y"),
                     loan_amount, monthly_rate_pct, tenor_months, interest_method, collateral_type, collateral_desc, collateral_addr.strip(), "Pending", CURRENT_USER,
                 ),
             )
@@ -3798,7 +4808,7 @@ elif menu == "✅ Loan Approval":
                 )
             conn.commit()
             conn.close()
-            log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_LOAN", "Loan", next_loan_id, f"App: {app_row['app_id']} | {next_ac_no} | {sel_sector} | {loan_amount:,.2f} MMK")
+            log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_LOAN", "Loan", next_loan_id, f"App: {app_row['app_id']} | {next_ac_no} | {sel_sector} | FirstDue: {first_repay_str or 'Auto'} | {loan_amount:,.2f} MMK")
             st.success(f"**{next_loan_id} ({next_ac_no})** ကို Pending အဖြစ် တင်သွင်းပြီးပါပြီ။")
             st.rerun()
 
@@ -3828,7 +4838,7 @@ elif menu == "✅ Loan Approval":
                 pb1, pb2 = st.columns(2)
                 with pb1:
                     if st.button("💾 Save Loan Changes", type="primary", use_container_width=True, key=f"pl_save_{pl_id}"):
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute(
                             "UPDATE loans SET loan_amount=?, collateral_type=?, collateral_desc=?, collateral_addr=? WHERE loan_id=? AND status='Pending'",
                             (pl_amt, pl_col, pl_desc.strip(), pl_addr.strip(), pl_id),
@@ -3840,7 +4850,7 @@ elif menu == "✅ Loan Approval":
                         st.rerun()
                 with pb2:
                     if st.button("🗑️ Delete Pending Loan (အပြီးဖျက်မည်)", use_container_width=True, key=f"pl_del_{pl_id}"):
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute("DELETE FROM loans WHERE loan_id=? AND status='Pending'", (pl_id,))
                         conn.commit()
                         conn.close()
@@ -3854,9 +4864,12 @@ elif menu == "✅ Loan Approval":
 
 
 # ---------------------------------------------------------
-# PAGE: Edit Approved Loan Application / Approved Loan
+# PAGE: Edit Approved Loan Application / Approved Loan + Admin/Checker Safe Delete
 # ---------------------------------------------------------
 elif menu == "✏️ Edit Approved App / Loan":
+    if IS_AUDITOR:
+        st.warning("⛔ Read-Only Auditor: Approved App / Loan ပြင်ဆင်/ဖျက်သိမ်းခွင့် မရှိပါ။")
+        st.stop()
     st.title("Edit Approved Loan Application / Approved Loan")
     tab_eapp, tab_eloan = st.tabs(["📝 Edit Approved Loan Application", "✅ Edit Approved Loan"])
 
@@ -3897,7 +4910,7 @@ elif menu == "✏️ Edit Approved App / Loan":
                     elif not changes:
                         st.warning("ဘာအချက်အလက်မှ မပြောင်းလဲရသေးပါ။")
                     else:
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute(
                             """
                             INSERT INTO app_loan_edit_requests (
@@ -3911,6 +4924,28 @@ elif menu == "✏️ Edit Approved App / Loan":
                         conn.close()
                         log_audit(CURRENT_USER, CURRENT_ROLE, "REQUEST_APP_EDIT", "LoanApplication", aid, f"Reason: {edit_reason.strip()} | Changes: {json.dumps(changes, ensure_ascii=False)}")
                         st.success(f"`{aid}` အတွက် ပြင်ဆင်ချက်ကို Checker Queue ထံ တင်ပြပြီးပါပြီ။")
+
+            if CAN_LOAN_APPROVE:
+                with st.expander("🗑️ Delete This Approved Application (Loan Checker / Admin Only)", expanded=False):
+                    st.warning("ဤ Application ဖြင့် Loan စာရင်း ဖွင့်ထားခြင်း မရှိမှသာ ဖျက်သင့်ပါသည်။")
+                    del_reason_a = st.text_input("ဖျက်ရသည့် အကြောင်းအရင်း (Delete Reason) *", key=f"del_app_r_{aid}")
+                    if st.button("🗑️ Confirm Delete Application", key=f"del_app_btn_{aid}", type="secondary"):
+                        if not del_reason_a.strip():
+                            st.warning("ဖျက်ရသည့် အကြောင်းအရင်းကို မဖြစ်မနေ ဖြည့်ပါ။")
+                        else:
+                            conn = sqlite3.connect(DB_PATH)
+                            linked = conn.execute("SELECT COUNT(*) FROM loans WHERE app_id=?", (aid,)).fetchone()[0]
+                            if linked > 0:
+                                conn.close()
+                                st.error(f"ဤ `{aid}` ဖြင့် Loan ({linked} ခု) ဖွင့်ပြီးသား ဖြစ်နေလို့ ဖျက်လို့ မရပါ။ Loan ကို အရင်ဖျက်ပါ။")
+                            else:
+                                conn.execute("DELETE FROM loan_applications WHERE app_id=?", (aid,))
+                                conn.commit()
+                                conn.close()
+                                log_audit(CURRENT_USER, CURRENT_ROLE, "DELETE_APPROVED_APP", "LoanApplication", aid, f"Deleted {sel_arow['applicant_name']} | Reason: {del_reason_a.strip()}")
+                                st.success(f"`{aid}` ကို အပြီးဖျက်ပြီးပါပြီ။")
+                                st.rerun()
+
             render_entity_audit_trail("LoanApplication", aid, f"📜 Audit Trail for {aid}")
 
     with tab_eloan:
@@ -3922,7 +4957,7 @@ elif menu == "✏️ Edit Approved App / Loan":
             lmap = {f"{r['loan_id']} ({r['loan_ac_no']}) - {r['customer_name']} | {float(r['loan_amount']):,.2f} MMK": r for _, r in loans_approved.iterrows()}
             sel_lrow = lmap[st.selectbox("Approved Loan ရွေးပါ *", list(lmap.keys()), key="eloan_sel")]
             lid = sel_lrow["loan_id"]
-            editable_loan_cols = ["approve_date", "disbursement_date", "maturity_date", "loan_amount", "interest_rate_monthly", "tenor_months", "sector_mmcb", "msme_category", "related_party_flag", "capital_excess_flag", "collateral_type", "collateral_desc", "collateral_addr"]
+            editable_loan_cols = ["approve_date", "disbursement_date", "first_repayment_date", "maturity_date", "loan_amount", "interest_rate_monthly", "tenor_months", "sector_mmcb", "msme_category", "related_party_flag", "capital_excess_flag", "collateral_type", "collateral_desc", "collateral_addr"]
 
             with st.form(f"req_edit_loan_{lid}"):
                 st.markdown(f"**Loan ID:** `{lid}` (`{sel_lrow['loan_ac_no']}`) | **Customer:** {sel_lrow['customer_name']}")
@@ -3950,7 +4985,7 @@ elif menu == "✏️ Edit Approved App / Loan":
                     elif not changes:
                         st.warning("ဘာအချက်အလက်မှ မပြောင်းလဲရသေးပါ။")
                     else:
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute(
                             """
                             INSERT INTO app_loan_edit_requests (
@@ -3964,13 +4999,41 @@ elif menu == "✏️ Edit Approved App / Loan":
                         conn.close()
                         log_audit(CURRENT_USER, CURRENT_ROLE, "REQUEST_LOAN_EDIT", "Loan", lid, f"Reason: {edit_reason.strip()} | Changes: {json.dumps(changes, ensure_ascii=False)}")
                         st.success(f"`{lid}` အတွက် ပြင်ဆင်ချက်ကို Checker Queue ထံ တင်ပြပြီးပါပြီ။")
+
+            if CAN_LOAN_APPROVE:
+                with st.expander("🗑️ Delete This Approved Loan (Loan Checker / Admin Only)", expanded=False):
+                    st.warning("ဤ Loan အတွက် Collection (ငွေသွင်းမှတ်တမ်း) မရှိမှသာ ဖျက်သင့်ပါသည်။")
+                    del_reason_l = st.text_input("ဖျက်ရသည့် အကြောင်းအရင်း (Delete Reason) *", key=f"del_loan_r_{lid}")
+                    if st.button("🗑️ Confirm Delete Loan", key=f"del_loan_btn_{lid}", type="secondary"):
+                        if not del_reason_l.strip():
+                            st.warning("ဖျက်ရသည့် အကြောင်းအရင်းကို မဖြစ်မနေ ဖြည့်ပါ။")
+                        else:
+                            conn = sqlite3.connect(DB_PATH)
+                            col_cnt = conn.execute("SELECT COUNT(*) FROM collection_entries WHERE loan_id=? AND status='Approved'", (lid,)).fetchone()[0]
+                            if col_cnt > 0:
+                                conn.close()
+                                st.error(f"ဤ `{lid}` တွင် Approved Collection ({col_cnt} ခု) ရှိနေလို့ ဖျက်လို့ မရပါ။")
+                            else:
+                                conn.execute("DELETE FROM repayment_schedule WHERE loan_id=?", (lid,))
+                                conn.execute("DELETE FROM loan_diary WHERE loan_id=?", (lid,))
+                                conn.execute("DELETE FROM penalty_calculation_log WHERE loan_id=?", (lid,))
+                                conn.execute("DELETE FROM loans WHERE loan_id=?", (lid,))
+                                conn.commit()
+                                conn.close()
+                                log_audit(CURRENT_USER, CURRENT_ROLE, "DELETE_APPROVED_LOAN", "Loan", lid, f"Deleted {sel_lrow['loan_ac_no']} | Reason: {del_reason_l.strip()}")
+                                st.success(f"`{lid}` ({sel_lrow['loan_ac_no']}) ကို ဖျက်ပြီးပါပြီ။")
+                                st.rerun()
+
             render_entity_audit_trail("Loan", lid, f"📜 Audit Trail for {lid}")
 
 
 # ---------------------------------------------------------
-# PAGE: Collection Entry (Maker) - Due Date + Edit/Delete Pending
+# PAGE: Collection Entry (Maker)
 # ---------------------------------------------------------
 elif menu == "💳 Collection Entry":
+    if IS_AUDITOR:
+        st.warning("⛔ Read-Only Auditor: Collection ထည့်သွင်း/ပြင်ဆင်/ဖျက်သိမ်းခွင့် မရှိပါ။")
+        st.stop()
     st.title("Collection Entry (Maker)")
     tab_col_new, tab_col_manage, tab_col_eslip = st.tabs([
         "➕ New Collection Entry",
@@ -3991,7 +5054,7 @@ elif menu == "💳 Collection Entry":
             sel_loan = loan_map[st.selectbox("Loan A/C ရွေးပါ *", list(loan_map.keys()), key="col_loan_sel")]
             lid = str(sel_loan["loan_id"])
 
-            conn = get_db_conn()
+            conn = sqlite3.connect(DB_PATH)
             df_sched = pd.read_sql_query(
                 "SELECT installment_no, due_date, principal_due, interest_due, total_due, status FROM repayment_schedule WHERE loan_id=? ORDER BY installment_no ASC",
                 conn,
@@ -4050,7 +5113,7 @@ elif menu == "💳 Collection Entry":
             with st.form("collection_entry_form", clear_on_submit=True):
                 c1, c2, c3 = st.columns(3)
                 with c1:
-                    trx_date = st.date_input("Date *", value=datetime.today())
+                    trx_date = st.date_input("Date *", value=datetime.today(), format="DD/MM/YYYY")
                 with c2:
                     trx_id = st.text_input("Trx ID (Ref / Voucher)", value="0")
                 with c3:
@@ -4068,7 +5131,7 @@ elif menu == "💳 Collection Entry":
                 remark = st.text_input("Remark")
                 if st.form_submit_button("Submit Collection for Checker Approval", type="primary"):
                     total_recv = round(cr_p + cr_i, 2)
-                    conn = get_db_conn()
+                    conn = sqlite3.connect(DB_PATH)
                     cur = conn.cursor()
                     cur.execute(
                         """
@@ -4125,7 +5188,7 @@ elif menu == "💳 Collection Entry":
                 c1, c2, c3 = st.columns(3)
                 with c1:
                     cur_dt = parse_date_safe(sel_ec["trx_date"]) or datetime.today().date()
-                    ec_date = st.date_input("Date", value=cur_dt, key=f"ec_dt_{ec_id}")
+                    ec_date = st.date_input("Date", value=cur_dt, key=f"ec_dt_{ec_id}", format="DD/MM/YYYY")
                 with c2:
                     ec_trx = st.text_input("Trx ID (Ref / Voucher)", value=str(sel_ec["trx_id"] or "0"), key=f"ec_trx_{ec_id}")
                 with c3:
@@ -4146,7 +5209,7 @@ elif menu == "💳 Collection Entry":
                 with b1:
                     if st.button("💾 Save Changes (ပြင်ဆင်မှု သိမ်းမည်)", type="primary", use_container_width=True, key=f"ec_save_{ec_id}"):
                         ec_total = round(ec_crp + ec_cri, 2)
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute(
                             """
                             UPDATE collection_entries
@@ -4162,7 +5225,7 @@ elif menu == "💳 Collection Entry":
                         st.rerun()
                 with b2:
                     if st.button("🗑️ Delete Pending Collection (ဖျက်မည်)", use_container_width=True, key=f"ec_del_{ec_id}"):
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute("DELETE FROM collection_entries WHERE col_id=? AND status='Pending'", (ec_id,))
                         conn.commit()
                         conn.close()
@@ -4187,7 +5250,7 @@ elif menu == "💳 Collection Entry":
 
 
 # ---------------------------------------------------------
-# PAGE: Checker Queue (Auto-refresh every 15s)
+# PAGE: Checker Queue
 # ---------------------------------------------------------
 elif menu == "🛡️ Checker Queue":
     st.title("Checker Queue (Dual Control)")
@@ -4195,7 +5258,270 @@ elif menu == "🛡️ Checker Queue":
 
 
 # ---------------------------------------------------------
-# PAGE: User Management (Supports maker / checker / admin)
+# PAGE: Dynamic Loan Product Setup (Admin / Checker)
+# ---------------------------------------------------------
+elif menu == "⚙️ Loan Product Setup":
+    if IS_AUDITOR:
+        st.warning("⛔ Read-Only Auditor: Loan Product Setup ပြင်ဆင်ခွင့် မရှိပါ။")
+        st.stop()
+    st.title("⚙️ Loan Product Setup (Dynamic Loan Types)")
+    st.caption("Loan Type အသစ်များ ဖန်တီးခြင်းနှင့် ရှိပြီးသား Loan Type များ၏ အတိုးနှုန်း၊ သက်တမ်း၊ အရင်း/အတိုး Frequency၊ Step %၊ Fees နှင့် HP Commission များကို ဤနေရာမှ ပြင်ဆင်နိုင်ပါသည်။")
+
+    tab_list, tab_add = st.tabs(["📋 Existing Loan Products (View / Edit)", "➕ Create New Loan Product / Term"])
+
+    FREQ_INT_OPTS = [1, 3, 6, 12]
+    FREQ_PRIN_OPTS = [0, 1, 3, 6, 12]
+    FREQ_INT_LABELS = {1: "လစဉ် (1 Month)", 3: "၃ လတစ်ကြိမ် (3 Months)", 6: "၆ လတစ်ကြိမ် (6 Months)", 12: "၁ နှစ်တစ်ကြိမ် (12 Months)"}
+    FREQ_PRIN_LABELS = {0: "သက်တမ်းကုန်မှ အပြည့်ဆပ် (At Maturity)", 1: "လစဉ် (1 Month)", 3: "၃ လတစ်ကြိမ် (3 Months)", 6: "၆ လတစ်ကြိမ် (6 Months)", 12: "၁ နှစ်တစ်ကြိမ် (12 Months)"}
+
+    with tab_list:
+        df_lp = load_loan_products_df(active_only=False)
+        if df_lp.empty:
+            st.info("Loan Product မရှိသေးပါ။")
+        else:
+            disp_cols = [c for c in [
+                "product_id", "product_name", "term_label", "prefix", "tenor_months",
+                "interest_rate_annual", "repayment_method", "interest_freq_months",
+                "principal_freq_months", "principal_step_pct", "service_pct",
+                "stamp_duty_pct", "doc_fee", "is_hp", "sale_commission_pct",
+                "default_first_due_day", "is_active"
+            ] if c in df_lp.columns]
+            disp_df = df_lp[disp_cols].copy()
+            if "is_active" in disp_df.columns:
+                disp_df["is_active"] = disp_df["is_active"].apply(lambda x: "Active ✅" if x == 1 else "Inactive ❌")
+            st.dataframe(disp_df, use_container_width=True, hide_index=True)
+
+            st.divider()
+            lp_map = {
+                f"#{r['product_id']} | {r['product_name']} - {r['term_label']} ({r['interest_rate_annual']}% p.a. | {r['repayment_method']})": r
+                for _, r in df_lp.iterrows()
+            }
+            sel_lp = lp_map[st.selectbox("ပြင်ဆင်/ပိတ် လိုသည့် Product ရွေးပါ", list(lp_map.keys()), key="lp_edit_sel")]
+            pid = int(sel_lp["product_id"])
+
+            with st.container(border=True):
+                st.markdown(f"#### ✏️ Edit Product `#{pid}` — {sel_lp['product_name']} ({sel_lp['term_label']})")
+                ec1, ec2, ec3 = st.columns(3)
+                with ec1:
+                    e_pname = st.text_input("Loan Product Name *", value=str(sel_lp["product_name"]), key=f"lp_en_{pid}")
+                    e_pfx = st.text_input("A/C No. Prefix *", value=str(sel_lp["prefix"]), key=f"lp_ep_{pid}")
+                with ec2:
+                    e_tlabel = st.text_input("Term Label *", value=str(sel_lp["term_label"]), key=f"lp_et_{pid}")
+                    e_months = st.number_input("Tenor (Months) *", min_value=1, max_value=120, value=int(sel_lp["tenor_months"] or 12), step=1, key=f"lp_em_{pid}")
+                with ec3:
+                    e_rate = st.number_input("Annual Interest Rate (%)", min_value=0.0, value=float(sel_lp["interest_rate_annual"] or 0.0), step=0.5, key=f"lp_er_{pid}")
+                    cur_sec = str(sel_lp.get("default_sector") or "အထွေထွေ")
+                    s_idx = SECTOR_LABELS_P1.index(cur_sec) if cur_sec in SECTOR_LABELS_P1 else len(SECTOR_LABELS_P1) - 1
+                    e_sec = st.selectbox("Default CBM Sector", SECTOR_LABELS_P1, index=s_idx, key=f"lp_es_{pid}")
+
+                cur_meth = str(sel_lp.get("repayment_method") or "EMI")
+                is_cur_emi = "EMI" in cur_meth.upper()
+                e_rm_type = st.radio(
+                    "အတိုးတွက်သည့်စနစ် *",
+                    ["EMI (အတိုး+အရင်း လစဉ်ပုံမှန်)", "Bullet (စိတ်ကြိုက် Frequency ရွေးမည်)"],
+                    index=0 if is_cur_emi else 1,
+                    horizontal=True,
+                    key=f"lp_erm_{pid}",
+                )
+
+                if e_rm_type.startswith("Bullet"):
+                    bf1, bf2, bf3 = st.columns(3)
+                    cur_if = int(sel_lp.get("interest_freq_months") or 1)
+                    if cur_if not in FREQ_INT_OPTS:
+                        cur_if = 1
+                    with bf1:
+                        e_if = st.selectbox(
+                            "အတိုးပေးဆပ်မည့်အကြိမ်",
+                            FREQ_INT_OPTS,
+                            index=FREQ_INT_OPTS.index(cur_if),
+                            format_func=lambda x: FREQ_INT_LABELS[x],
+                            key=f"lp_eif_{pid}",
+                        )
+                    cur_pf = int(sel_lp.get("principal_freq_months") or 0)
+                    if cur_pf not in FREQ_PRIN_OPTS:
+                        cur_pf = 0
+                    with bf2:
+                        e_pf = st.selectbox(
+                            "အရင်းပြန်ဆပ်မည့်အကြိမ်",
+                            FREQ_PRIN_OPTS,
+                            index=FREQ_PRIN_OPTS.index(cur_pf),
+                            format_func=lambda x: FREQ_PRIN_LABELS[x],
+                            key=f"lp_epf_{pid}",
+                        )
+                    with bf3:
+                        e_step_pct = st.number_input(
+                            "တစ်ကြိမ်လျှင် ဆပ်မည့်အရင်း (%) [0 = အညီအမျှခွဲဆပ်]",
+                            min_value=0.0,
+                            max_value=100.0,
+                            value=float(sel_lp.get("principal_step_pct") or 0.0),
+                            step=5.0,
+                            key=f"lp_esp_{pid}",
+                        )
+                    e_rm_code = f"BULLET_M{e_if}_P{e_pf}_PCT{e_step_pct:g}"
+                else:
+                    e_if, e_pf, e_step_pct = 1, 1, 0.0
+                    e_rm_code = "EMI"
+
+                fc1, fc2, fc3 = st.columns(3)
+                with fc1:
+                    e_svc = st.number_input("Service Charge (% on Loan Amount)", min_value=0.0, value=float(sel_lp.get("service_pct") or 0.0), step=0.1, key=f"lp_esvc_{pid}")
+                with fc2:
+                    e_stamp = st.number_input("Stamp Duty (% on Loan Amount)", min_value=0.0, value=float(sel_lp.get("stamp_duty_pct") or 0.5), step=0.1, key=f"lp_estamp_{pid}")
+                with fc3:
+                    e_doc = st.number_input("Doc Fee (MMK)", min_value=0.0, value=float(sel_lp.get("doc_fee") or 5000.0), step=1000.0, key=f"lp_edoc_{pid}")
+
+                hc1, hc2, hc3 = st.columns(3)
+                cur_hp = bool(int(sel_lp.get("is_hp") or sel_lp.get("has_down_payment") or 0))
+                with hc1:
+                    e_hp = st.checkbox("Hire Purchase (HP) ဖြစ်ပါသည်", value=cur_hp, key=f"lp_ehp_{pid}")
+                with hc2:
+                    e_scomm = st.number_input("Sale Commission (% on Sale Price)", min_value=0.0, value=float(sel_lp.get("sale_commission_pct") or 0.0), step=0.1, disabled=(not e_hp), key=f"lp_esc_{pid}")
+                with hc3:
+                    e_day = st.number_input("Default First Due Day (0=Auto)", min_value=0, max_value=28, value=int(sel_lp.get("default_first_due_day") or 0), key=f"lp_ed_{pid}")
+
+                b1, b2 = st.columns(2)
+                with b1:
+                    if st.button("💾 Save All Updates", type="primary", use_container_width=True, key=f"lp_save_{pid}"):
+                        conn = sqlite3.connect(DB_PATH)
+                        conn.execute(
+                            """
+                            UPDATE loan_products
+                            SET product_name=?, prefix=?, term_label=?, tenor_months=?,
+                                interest_rate_annual=?, default_sector=?, repayment_method=?,
+                                interest_freq_months=?, principal_freq_months=?, principal_step_pct=?,
+                                service_pct=?, stamp_duty_pct=?, doc_fee=?,
+                                has_down_payment=?, down_payments_json=?, is_hp=?, sale_commission_pct=?,
+                                default_first_due_day=?
+                            WHERE product_id=?
+                            """,
+                            (
+                                e_pname.strip(), e_pfx.strip().upper(), e_tlabel.strip(), int(e_months),
+                                float(e_rate), e_sec, e_rm_code,
+                                int(e_if), int(e_pf), float(e_step_pct),
+                                float(e_svc), float(e_stamp), float(e_doc),
+                                1 if e_hp else 0, json.dumps(["40%", "50%"] if e_hp else []),
+                                1 if e_hp else 0, float(e_scomm if e_hp else 0.0),
+                                int(e_day), pid,
+                            ),
+                        )
+                        conn.commit()
+                        conn.close()
+                        log_audit(CURRENT_USER, CURRENT_ROLE, "UPDATE_LOAN_PRODUCT", "LoanProduct", str(pid), f"{e_pname.strip()} {e_tlabel.strip()} | {e_rm_code} | Rate={e_rate}% | Svc={e_svc}% | Stamp={e_stamp}%")
+                        st.success("ပြင်ဆင်ချက်အားလုံးကို သိမ်းဆည်းပြီးပါပြီ။ (နောက်ထပ် ထုတ်ချေးမည့် Loan များအတွက် သက်ရောက်ပါမည်)")
+                        st.rerun()
+                with b2:
+                    cur_act = int(sel_lp["is_active"])
+                    if st.button("Deactivate (ပိတ်မည်)" if cur_act == 1 else "Activate (ပြန်ဖွင့်မည်)", use_container_width=True, key=f"lp_tog_{pid}"):
+                        conn = sqlite3.connect(DB_PATH)
+                        conn.execute("UPDATE loan_products SET is_active=? WHERE product_id=?", (0 if cur_act == 1 else 1, pid))
+                        conn.commit()
+                        conn.close()
+                        log_audit(CURRENT_USER, CURRENT_ROLE, "TOGGLE_LOAN_PRODUCT", "LoanProduct", str(pid), f"is_active={0 if cur_act == 1 else 1}")
+                        st.rerun()
+
+    with tab_add:
+        if IS_AUDITOR:
+            st.warning("⛔ Read-Only Auditor: Diary ထည့်သွင်းခွင့် မရှိပါ။")
+            st.stop()
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            p_name = st.text_input("Loan Product Name *", placeholder="ဥပမာ - Gold Loan", key="lp_new_name")
+            p_prefix = st.text_input("A/C No. Prefix *", placeholder="ဥပမာ - GL", key="lp_new_pfx")
+        with c2:
+            t_label = st.text_input("Term Label *", placeholder="ဥပမာ - 1 Yr (12 Months)", key="lp_new_tlbl")
+            t_months = st.number_input("Tenor (Months) *", min_value=1, max_value=120, value=12, step=1, key="lp_new_mths")
+        with c3:
+            p_rate = st.number_input("Annual Interest Rate (%) *", min_value=0.0, value=24.0, step=0.5, key="lp_new_rate")
+            p_sector = st.selectbox("Default CBM Sector", SECTOR_LABELS_P1, index=len(SECTOR_LABELS_P1) - 1, key="lp_new_sec")
+
+        st.markdown("##### ၁။ အတိုးတွက်ချက်မှုနှင့် ပေးဆပ်မည့်စနစ် (Interest & Repayment Method)")
+        rm_type = st.radio(
+            "အတိုးတွက်သည့်စနစ် *",
+            ["EMI (အတိုး+အရင်း လစဉ်ပုံမှန်)", "Bullet (စိတ်ကြိုက် Frequency ရွေးမည်)"],
+            horizontal=True,
+            key="lp_new_rmtype",
+        )
+
+        if rm_type.startswith("Bullet"):
+            bf1, bf2, bf3 = st.columns(3)
+            with bf1:
+                i_freq = st.selectbox(
+                    "အတိုးပေးဆပ်မည့်အကြိမ်",
+                    FREQ_INT_OPTS,
+                    format_func=lambda x: FREQ_INT_LABELS[x],
+                    key="lp_new_ifreq",
+                )
+            with bf2:
+                p_freq = st.selectbox(
+                    "အရင်းပြန်ဆပ်မည့်အကြိမ်",
+                    FREQ_PRIN_OPTS,
+                    format_func=lambda x: FREQ_PRIN_LABELS[x],
+                    key="lp_new_pfreq",
+                )
+            with bf3:
+                p_step_pct = st.number_input(
+                    "တစ်ကြိမ်လျှင် ဆပ်မည့်အရင်း (%) [0 = အညီအမျှခွဲဆပ်]",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=0.0,
+                    step=5.0,
+                    key="lp_new_spct",
+                )
+            rm_code = f"BULLET_M{i_freq}_P{p_freq}_PCT{p_step_pct:g}"
+        else:
+            i_freq, p_freq, p_step_pct = 1, 1, 0.0
+            rm_code = "EMI"
+
+        st.markdown("##### ၂။ ဝန်ဆောင်ခနှင့် အခကြေးငွေများ (Fees & Charges)")
+        fc1, fc2, fc3 = st.columns(3)
+        with fc1:
+            p_svc = st.number_input("Service Charge (% on Loan Amount)", min_value=0.0, value=1.0, step=0.1, key="lp_new_svc")
+        with fc2:
+            p_stamp = st.number_input("Stamp Duty / တံဆိပ်ခေါင်းဖိုး (% on Loan Amount)", min_value=0.0, value=0.5, step=0.1, key="lp_new_stamp")
+        with fc3:
+            p_doc = st.number_input("Doc Fee (MMK)", min_value=0.0, value=5000.0, step=1000.0, key="lp_new_doc")
+
+        hc1, hc2, hc3 = st.columns(3)
+        with hc1:
+            is_hp = st.checkbox("Hire Purchase (HP) ဖြစ်ပါသည် (Down Payment & Sale Price ပါရှိ)", value=False, key="lp_new_ishp")
+        with hc2:
+            p_sale_comm = st.number_input("Sale Commission (% on Sale Price)", min_value=0.0, value=1.0 if is_hp else 0.0, step=0.1, disabled=(not is_hp), key="lp_new_scomm")
+        with hc3:
+            p_first_day = st.number_input("Default First Due Day (0 = Auto, 5 = လဆန်း ၅ ရက်)", min_value=0, max_value=28, value=0, key="lp_new_fday")
+
+        if st.button("➕ Create Loan Product", type="primary", use_container_width=True, key="lp_new_save"):
+            if not p_name.strip() or not p_prefix.strip() or not t_label.strip():
+                st.warning("Product Name၊ Prefix နဲ့ Term Label ကို မဖြစ်မနေ ဖြည့်ပေးပါ။")
+            else:
+                conn = sqlite3.connect(DB_PATH)
+                conn.execute(
+                    """
+                    INSERT INTO loan_products (
+                        product_name, term_label, prefix, tenor_months, interest_rate_annual,
+                        service_pct, stamp_duty_pct, doc_fee, repayment_method,
+                        interest_freq_months, principal_freq_months, principal_step_pct,
+                        has_down_payment, down_payments_json, is_hp, sale_commission_pct,
+                        default_sector, default_first_due_day, is_active, created_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        p_name.strip(), t_label.strip(), p_prefix.strip().upper(), int(t_months),
+                        float(p_rate), float(p_svc), float(p_stamp), float(p_doc), rm_code,
+                        int(i_freq), int(p_freq), float(p_step_pct),
+                        1 if is_hp else 0, json.dumps(["40%", "50%"] if is_hp else []),
+                        1 if is_hp else 0, float(p_sale_comm if is_hp else 0.0),
+                        p_sector, int(p_first_day), CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    ),
+                )
+                conn.commit()
+                conn.close()
+                log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_LOAN_PRODUCT", "LoanProduct", p_name.strip(), f"{t_label} | {rm_code} | {p_rate}% | Svc={p_svc}% | Stamp={p_stamp}%")
+                st.success(f"**{p_name.strip()} ({t_label})** — Method: `{rm_code}` ကို အောင်မြင်စွာ ဖန်တီးပြီးပါပြီ။")
+                st.rerun()
+
+
+# ---------------------------------------------------------
+# PAGE: User Management
 # ---------------------------------------------------------
 elif menu == "👤 User Management":
     st.title("User Management")
@@ -4207,14 +5533,14 @@ elif menu == "👤 User Management":
                 new_uname = st.text_input("Username *")
                 new_fullname = st.text_input("Full Name")
             with c2:
-                new_role = st.selectbox("Role *", ["maker", "checker", "admin"])
+                new_role = st.selectbox("Role *", ["maker", "finance_maker", "checker", "finance_checker", "auditor", "admin"])
                 new_pass = st.text_input("Initial Password *", type="password")
             if st.form_submit_button("Create User", type="primary"):
                 if not new_uname.strip() or not new_pass.strip():
                     st.warning("Username နှင့် Password ကို မဖြစ်မနေ ဖြည့်ပါ။")
                 else:
                     try:
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute(
                             "INSERT INTO users (username, password_hash, role, full_name, is_active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
                             (new_uname.strip(), hash_password(new_pass), new_role, new_fullname.strip(), datetime.now().strftime("%Y-%m-%d %H:%M")),
@@ -4227,7 +5553,7 @@ elif menu == "👤 User Management":
                         st.error("ဒီ Username ရှိပြီးသား ဖြစ်နေပါသည်။")
 
     with tab_list:
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         df_u = pd.read_sql_query("SELECT username, full_name, role, is_active, created_at FROM users ORDER BY username ASC", conn)
         conn.close()
         df_u["Status"] = df_u["is_active"].apply(lambda x: "Active" if x == 1 else "Inactive")
@@ -4240,7 +5566,7 @@ elif menu == "👤 User Management":
             reset_pw = st.text_input("New Password (Reset ချရန်)", type="password", key="admin_reset_pw")
             if st.button("Reset Password", type="primary", use_container_width=True):
                 if reset_pw.strip():
-                    conn = get_db_conn()
+                    conn = sqlite3.connect(DB_PATH)
                     conn.execute("UPDATE users SET password_hash=? WHERE username=?", (hash_password(reset_pw), sel_u))
                     conn.commit()
                     conn.close()
@@ -4255,7 +5581,7 @@ elif menu == "👤 User Management":
                     st.warning("ကိုယ့် Account ကို ပြန်ပိတ်လို့ မရပါဘူး။")
                 else:
                     new_st = 0 if cur_status == 1 else 1
-                    conn = get_db_conn()
+                    conn = sqlite3.connect(DB_PATH)
                     conn.execute("UPDATE users SET is_active=? WHERE username=?", (new_st, sel_u))
                     conn.commit()
                     conn.close()
@@ -4268,7 +5594,7 @@ elif menu == "👤 User Management":
                 if sel_u == CURRENT_USER:
                     st.warning("ကိုယ့် Account ကို အပြီးဖျက်လို့ မရပါဘူး။")
                 else:
-                    conn = get_db_conn()
+                    conn = sqlite3.connect(DB_PATH)
                     conn.execute("DELETE FROM users WHERE username=?", (sel_u,))
                     conn.commit()
                     conn.close()
@@ -4292,15 +5618,15 @@ elif menu == "📅 Repayment Schedule":
         sel_loan = loan_options[st.selectbox("ချေးငွေ ရွေးချယ်ပါ *", list(loan_options.keys()))]
         sel_lid = sel_loan["loan_id"]
 
-        if st.button("♻️ Regenerate Schedule (DB အဟောင်းဖျက်ပြီး ပြန်တွက်မည်)", key=f"regen_{sel_lid}", type="primary"):
-            conn = get_db_conn()
+        if st.button("♻️ Regenerate Schedule (DB အဟောင်းဖျက်ပြီး ပြန်တွက်မည်)", key=f"regen_{sel_lid}", type="primary", disabled=IS_AUDITOR):
+            conn = sqlite3.connect(DB_PATH)
             generate_and_save_schedule(conn.cursor(), sel_loan)
             conn.commit()
             conn.close()
             log_audit(CURRENT_USER, CURRENT_ROLE, "REGENERATE_SCHEDULE", "Loan", sel_lid, "Regenerated repayment schedule")
             st.rerun()
 
-        conn = get_db_conn()
+        conn = sqlite3.connect(DB_PATH)
         df_sched = pd.read_sql_query(
             "SELECT installment_no, due_date, principal_due, interest_due, total_due, ending_balance, status, paid_date FROM repayment_schedule WHERE loan_id=? ORDER BY installment_no ASC",
             conn,
@@ -4309,128 +5635,72 @@ elif menu == "📅 Repayment Schedule":
         conn.close()
 
         if df_sched.empty:
-            st.warning("DB ထဲတွင် Schedule မသိမ်းရသေးပါ — Live Calculation ဖြင့် ပြသနေပါသည်။")
-            try:
-                start_date = datetime.strptime(str(sel_loan["disbursement_date"]), "%d-%m-%y")
-            except Exception:
-                start_date = datetime.today()
+            st.warning("DB ထဲတွင် Schedule မသိမ်းရသေးပါ — `♻️ Regenerate Schedule` ခလုတ်ကို နှိပ်ပါ။")
+        else:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Loan Amount (MMK)", f"{float(sel_loan['loan_amount']):,.2f}")
+            m2.metric("Tenor", f"{int(sel_loan['tenor_months'])} Months")
+            m3.metric("Total Interest (MMK)", f"{float(df_sched['interest_due'].sum()):,.2f}")
+            m4.metric("Total Repayment (MMK)", f"{float(df_sched['total_due'].sum()):,.2f}")
 
-            loan_amount = float(sel_loan["loan_amount"])
-            monthly_rate = float(sel_loan["interest_rate_monthly"]) / 100.0
-            months = int(sel_loan["tenor_months"])
-            method = str(sel_loan["interest_method"])
+            show_sched = df_sched.rename(columns={
+                "installment_no": "လ (No.)", "due_date": "ပြန်ဆပ်ရက်စွဲ", "principal_due": "အရင်း",
+                "interest_due": "အတိုး", "total_due": "စုစုပေါင်း", "ending_balance": "လက်ကျန်အရင်း",
+                "status": "အခြေအနေ", "paid_date": "ပေးသွင်းရက်စွဲ",
+            })
+            st.dataframe(format_amounts_df(show_sched), use_container_width=True, hide_index=True)
 
-            live_rows = []
-            if "EMI" in method:
-                emi_raw = (
-                    loan_amount
-                    * (monthly_rate * (1 + monthly_rate) ** months)
-                    / ((1 + monthly_rate) ** months - 1)
-                )
-                balance = round(loan_amount, 2)
-                for i in range(1, months + 1):
-                    due_date = (start_date + relativedelta(months=i)).strftime("%Y-%m-%d")
-                    interest_amt = round(balance * monthly_rate, 2)
-                    if i < months:
-                        principal_amt = round(emi_raw - interest_amt, 2)
-                        total_amt = round(principal_amt + interest_amt, 2)
-                        balance = round(balance - principal_amt, 2)
-                    else:
-                        principal_amt = round(balance, 2)
-                        total_amt = round(principal_amt + interest_amt, 2)
-                        balance = 0.00
-                    live_rows.append({
-                        "installment_no": i,
-                        "due_date": due_date,
-                        "principal_due": principal_amt,
-                        "interest_due": interest_amt,
-                        "total_due": total_amt,
-                        "ending_balance": balance,
-                        "status": "Preview",
-                        "paid_date": None,
-                    })
-            else:
-                mi = round(loan_amount * monthly_rate, 2)
-                for i in range(1, months + 1):
-                    due_date = (start_date + relativedelta(months=i)).strftime("%Y-%m-%d")
-                    p_amt = 0.00 if i < months else round(loan_amount, 2)
-                    bal = round(loan_amount, 2) if i < months else 0.00
-                    live_rows.append({
-                        "installment_no": i,
-                        "due_date": due_date,
-                        "principal_due": p_amt,
-                        "interest_due": mi,
-                        "total_due": round(mi + p_amt, 2),
-                        "ending_balance": bal,
-                        "status": "Preview",
-                        "paid_date": None,
-                    })
-            df_sched = pd.DataFrame(live_rows)
+            rows_html = "".join([
+                f"<tr><td style='text-align:center;'>{int(sr['installment_no'])}</td><td style='text-align:center;'>{sr['due_date']}</td>"
+                f"<td style='text-align:right;'>{float(sr['principal_due']):,.2f}</td><td style='text-align:right;'>{float(sr['interest_due']):,.2f}</td>"
+                f"<td style='text-align:right; font-weight:600;'>{float(sr['total_due']):,.2f}</td><td style='text-align:right;'>{float(sr['ending_balance']):,.2f}</td>"
+                f"<td style='text-align:center;'>{sr['status']}</td></tr>"
+                for _, sr in df_sched.iterrows()
+            ])
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Loan Amount (MMK)", f"{float(sel_loan['loan_amount']):,.2f}")
-        m2.metric("Tenor", f"{int(sel_loan['tenor_months'])} Months")
-        m3.metric("Total Interest (MMK)", f"{float(df_sched['interest_due'].sum()):,.2f}")
-        m4.metric("Total Repayment (MMK)", f"{float(df_sched['total_due'].sum()):,.2f}")
-
-        show_sched = df_sched.rename(columns={
-            "installment_no": "လ (No.)", "due_date": "ပြန်ဆပ်ရက်စွဲ", "principal_due": "အရင်း",
-            "interest_due": "အတိုး", "total_due": "စုစုပေါင်း", "ending_balance": "လက်ကျန်အရင်း",
-            "status": "အခြေအနေ", "paid_date": "ပေးသွင်းရက်စွဲ",
-        })
-        st.dataframe(format_amounts_df(show_sched), use_container_width=True, hide_index=True)
-
-        rows_html = "".join([
-            f"<tr><td style='text-align:center;'>{int(sr['installment_no'])}</td><td style='text-align:center;'>{sr['due_date']}</td>"
-            f"<td style='text-align:right;'>{float(sr['principal_due']):,.2f}</td><td style='text-align:right;'>{float(sr['interest_due']):,.2f}</td>"
-            f"<td style='text-align:right; font-weight:600;'>{float(sr['total_due']):,.2f}</td><td style='text-align:right;'>{float(sr['ending_balance']):,.2f}</td>"
-            f"<td style='text-align:center;'>{sr['status']}</td></tr>"
-            for _, sr in df_sched.iterrows()
-        ])
-
-        print_html = f"""
-        <button onclick="printSchedule()" style="background:#6b0f1a; color:#fff; border:none; padding:10px 22px; border-radius:8px; font-size:15px; font-weight:600; cursor:pointer;">
-            🖨️ Print Repayment Schedule (A4 / PDF)
-        </button>
-        <script>
-        function printSchedule() {{
-            var w = window.open('', '_blank', 'width=900,height=700');
-            w.document.write(`<!DOCTYPE html><html><head><title>Repayment Schedule - {sel_lid}</title>
-            <style>
-                body {{ font-family:'Pyidaungsu','Segoe UI',Arial,sans-serif; padding:24px; font-size:12.5px; color:#1e293b; }}
-                .header {{ text-align:center; border-bottom:2px solid #6b0f1a; padding-bottom:10px; margin-bottom:16px; }}
-                .header h2 {{ margin:0; color:#6b0f1a; }}
-                .info-grid, table.sched {{ width:100%; border-collapse:collapse; margin-bottom:16px; }}
-                .info-grid td, table.sched td {{ padding:5px 8px; border:1px solid #cbd5e1; }}
-                .info-label {{ background:#f1f5f9; font-weight:600; width:20%; }}
-                table.sched th {{ background:#6b0f1a; color:#fff; padding:7px 6px; border:1px solid #6b0f1a; }}
-                .totals-row td {{ background:#fef2f2; font-weight:700; border-top:2px solid #6b0f1a; }}
-                .signatures {{ width:100%; margin-top:40px; text-align:center; }}
-                .signatures td {{ width:33%; padding-top:35px; font-size:12px; }}
-                .sig-line {{ border-top:1px solid #334155; width:70%; margin:0 auto 6px auto; }}
-            </style></head><body>
-            <div class="header"><h2>TREASURE MILLIONS FINANCE CO., LTD.</h2><p>ချေးငွေပြန်ဆပ်မှု အရစ်ကျဇယား (Loan Repayment Schedule)</p></div>
-            <table class="info-grid">
-                <tr><td class="info-label">Loan ID</td><td>{sel_loan['loan_id']}</td><td class="info-label">Customer ID</td><td>{sel_loan['customer_id']}</td></tr>
-                <tr><td class="info-label">Loan A/C No.</td><td>{sel_loan['loan_ac_no']}</td><td class="info-label">Customer Name</td><td><strong>{sel_loan['customer_name']}</strong></td></tr>
-                <tr><td class="info-label">Loan Product</td><td>{sel_loan['loan_product']}</td><td class="info-label">Loan Amount</td><td><strong>{float(sel_loan['loan_amount']):,.2f} MMK</strong></td></tr>
-                <tr><td class="info-label">Disbursement Date</td><td>{sel_loan['disbursement_date']}</td><td class="info-label">Maturity Date</td><td>{sel_loan['maturity_date']}</td></tr>
-            </table>
-            <table class="sched"><thead><tr><th>လ</th><th>ပြန်ဆပ်ရက်စွဲ</th><th>အရင်း</th><th>အတိုး</th><th>စုစုပေါင်း</th><th>လက်ကျန်အရင်း</th><th>အခြေအနေ</th></tr></thead>
-            <tbody>{rows_html}<tr class="totals-row"><td colspan="2" style="text-align:center;">စုစုပေါင်း</td>
-            <td style="text-align:right;">{float(df_sched['principal_due'].sum()):,.2f}</td>
-            <td style="text-align:right;">{float(df_sched['interest_due'].sum()):,.2f}</td>
-            <td style="text-align:right;">{float(df_sched['total_due'].sum()):,.2f}</td><td colspan="2"></td></tr></tbody></table>
-            <table class="signatures"><tr>
-                <td><div class="sig-line"></div>ပြင်ဆင်သူ (Prepared By)</td>
-                <td><div class="sig-line"></div>စစ်ဆေးအတည်ပြုသူ (Approved By)</td>
-                <td><div class="sig-line"></div>ချေးငွေလက်ခံသူ (Customer)<br><small>{sel_loan['customer_name']}</small></td>
-            </tr></table></body></html>`);
-            w.document.close(); w.focus(); setTimeout(function(){{ w.print(); }}, 400);
-        }}
-        </script>
-        """
-        components.html(print_html, height=70)
+            print_html = f"""
+            <button onclick="printSchedule()" style="background:#6b0f1a; color:#fff; border:none; padding:10px 22px; border-radius:8px; font-size:15px; font-weight:600; cursor:pointer;">
+                🖨️ Print Repayment Schedule (A4 / PDF)
+            </button>
+            <script>
+            function printSchedule() {{
+                var w = window.open('', '_blank', 'width=900,height=700');
+                w.document.write(`<!DOCTYPE html><html><head><title>Repayment Schedule - {sel_lid}</title>
+                <style>
+                    body {{ font-family:'Pyidaungsu','Segoe UI',Arial,sans-serif; padding:24px; font-size:12.5px; color:#1e293b; }}
+                    .header {{ text-align:center; border-bottom:2px solid #6b0f1a; padding-bottom:10px; margin-bottom:16px; }}
+                    .header h2 {{ margin:0; color:#6b0f1a; }}
+                    .info-grid, table.sched {{ width:100%; border-collapse:collapse; margin-bottom:16px; }}
+                    .info-grid td, table.sched td {{ padding:5px 8px; border:1px solid #cbd5e1; }}
+                    .info-label {{ background:#f1f5f9; font-weight:600; width:20%; }}
+                    table.sched th {{ background:#6b0f1a; color:#fff; padding:7px 6px; border:1px solid #6b0f1a; }}
+                    .totals-row td {{ background:#fef2f2; font-weight:700; border-top:2px solid #6b0f1a; }}
+                    .signatures {{ width:100%; margin-top:40px; text-align:center; }}
+                    .signatures td {{ width:33%; padding-top:35px; font-size:12px; }}
+                    .sig-line {{ border-top:1px solid #334155; width:70%; margin:0 auto 6px auto; }}
+                </style></head><body>
+                <div class="header"><h2>TREASURE MILLIONS FINANCE CO., LTD.</h2><p>ချေးငွေပြန်ဆပ်မှု အရစ်ကျဇယား (Loan Repayment Schedule)</p></div>
+                <table class="info-grid">
+                    <tr><td class="info-label">Loan ID</td><td>{sel_loan['loan_id']}</td><td class="info-label">Customer ID</td><td>{sel_loan['customer_id']}</td></tr>
+                    <tr><td class="info-label">Loan A/C No.</td><td>{sel_loan['loan_ac_no']}</td><td class="info-label">Customer Name</td><td><strong>{sel_loan['customer_name']}</strong></td></tr>
+                    <tr><td class="info-label">Loan Product</td><td>{sel_loan['loan_product']}</td><td class="info-label">Loan Amount</td><td><strong>{float(sel_loan['loan_amount']):,.2f} MMK</strong></td></tr>
+                    <tr><td class="info-label">Disbursement Date</td><td>{sel_loan['disbursement_date']}</td><td class="info-label">Maturity Date</td><td>{sel_loan['maturity_date']}</td></tr>
+                </table>
+                <table class="sched"><thead><tr><th>လ</th><th>ပြန်ဆပ်ရက်စွဲ</th><th>အရင်း</th><th>အတိုး</th><th>စုစုပေါင်း</th><th>လက်ကျန်အရင်း</th><th>အခြေအနေ</th></tr></thead>
+                <tbody>{rows_html}<tr class="totals-row"><td colspan="2" style="text-align:center;">စုစုပေါင်း</td>
+                <td style="text-align:right;">{float(df_sched['principal_due'].sum()):,.2f}</td>
+                <td style="text-align:right;">{float(df_sched['interest_due'].sum()):,.2f}</td>
+                <td style="text-align:right;">{float(df_sched['total_due'].sum()):,.2f}</td><td colspan="2"></td></tr></tbody></table>
+                <table class="signatures"><tr>
+                    <td><div class="sig-line"></div>ပြင်ဆင်သူ (Prepared By)</td>
+                    <td><div class="sig-line"></div>စစ်ဆေးအတည်ပြုသူ (Approved By)</td>
+                    <td><div class="sig-line"></div>ချေးငွေလက်ခံသူ (Customer)<br><small>{sel_loan['customer_name']}</small></td>
+                </tr></table></body></html>`);
+                w.document.close(); w.focus(); setTimeout(function(){{ w.print(); }}, 400);
+            }}
+            </script>
+            """
+            components.html(print_html, height=70)
         render_entity_audit_trail("Loan", sel_lid, f"📜 Audit Trail for {sel_lid}")
 
 
@@ -4447,7 +5717,7 @@ elif menu == "🧮 Loan Calculator":
         term_name = st.selectbox("Terms", list(config["terms"].keys()))
         term_info = config["terms"][term_name]
     with p3:
-        start_date = st.date_input("Start Date", value=datetime.today())
+        start_date = st.date_input("Start Date", value=datetime.today(), format="DD/MM/YYYY")
 
     a1, a2, a3 = st.columns(3)
     with a1:
@@ -4461,7 +5731,7 @@ elif menu == "🧮 Loan Calculator":
             st.info(f"Down Payment ({dp_str}): **{dp_amount:,.2f}** | Loan Limit: **{loan_limit:,.2f}**")
         else:
             dp_amount, loan_limit, sale_commission = 0.0, raw_amount, 0.0
-            st.info(f"Method: {'EMI Reducing' if config['method']=='EMI' else 'Bullet'}")
+            st.info(f"Method: {term_info.get('method', config['method'])}")
     with a3:
         annual_rate, service_pct = term_info["rate"], term_info["service_pct"]
         st.info(f"Interest: {annual_rate:.2f}% p.a. | Service: {service_pct:.2f}%")
@@ -4493,7 +5763,10 @@ elif menu == "🧮 Loan Calculator":
 
     rows = []
     if loan_limit > 0:
-        if config["method"] == "EMI":
+        rmeth = str(term_info.get("method", config["method"]))
+        int_freq = int(term_info.get("interest_freq", 1))
+        prin_freq = int(term_info.get("principal_freq", 0))
+        if "EMI" in rmeth:
             emi_raw = loan_limit * (monthly_rate * (1 + monthly_rate) ** months) / ((1 + monthly_rate) ** months - 1)
             bal = round(loan_limit, 2)
             for i in range(1, months + 1):
@@ -4508,16 +5781,29 @@ elif menu == "🧮 Loan Calculator":
                     bal = 0.00
                 rows.append({"လ": i, "Due Date": (start_date + relativedelta(months=i)).strftime("%Y-%m-%d"), "Total": f"{t_amt:,.2f}", "Principal": f"{p_amt:,.2f}", "Interest": f"{i_amt:,.2f}", "Balance": f"{bal:,.2f}"})
         else:
-            mi = round(loan_limit * monthly_rate, 2)
+            bal = round(loan_limit, 2)
+            acc_i = 0.0
+            prin_insts = (months // prin_freq) if (prin_freq > 0 and months >= prin_freq) else 1
+            fixed_p = round(loan_limit / prin_insts, 2) if prin_insts > 1 else loan_limit
             for i in range(1, months + 1):
-                p_amt = 0.00 if i < months else round(loan_limit, 2)
-                bal = round(loan_limit, 2) if i < months else 0.00
-                rows.append({"လ": i, "Due Date": (start_date + relativedelta(months=i)).strftime("%Y-%m-%d"), "Total": f"{(mi + p_amt):,.2f}", "Principal": f"{p_amt:,.2f}", "Interest": f"{mi:,.2f}", "Balance": f"{bal:,.2f}"})
+                acc_i += round(bal * monthly_rate, 2)
+                is_i = (i % int_freq == 0) or (i == months)
+                is_p = (i == months) if prin_freq == 0 else ((i % prin_freq == 0) or (i == months))
+                i_amt = round(acc_i, 2) if is_i else 0.0
+                if is_i:
+                    acc_i = 0.0
+                if is_p:
+                    p_amt = round(bal, 2) if i == months else min(fixed_p, bal)
+                    bal = round(bal - p_amt, 2)
+                else:
+                    p_amt = 0.0
+                if i_amt > 0 or p_amt > 0:
+                    rows.append({"လ": i, "Due Date": (start_date + relativedelta(months=i)).strftime("%Y-%m-%d"), "Total": f"{(i_amt + p_amt):,.2f}", "Principal": f"{p_amt:,.2f}", "Interest": f"{i_amt:,.2f}", "Balance": f"{bal:,.2f}"})
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 # ---------------------------------------------------------
-# PAGE: Customer Ledger (With Date Range + Delinquency Banner)
+# PAGE: Customer Ledger
 # ---------------------------------------------------------
 elif menu == "🧾 Customer Ledger":
     st.title("Customer / Loan Ledger (360° View)")
@@ -4533,7 +5819,6 @@ elif menu == "🧾 Customer Ledger":
         aid = str(lr.get("app_id") or "")
         loan_amt = round(float(lr["loan_amount"] or 0.0), 2)
 
-        # ဆက်စပ်နေသော CIF နှင့် Loan Application အချက်အလက်များကို ဆွဲထုတ်မည်
         df_cust = load_customers_df()
         df_apps = load_applications_df()
         app_match = df_apps[df_apps["app_id"] == aid] if (not df_apps.empty and aid) else pd.DataFrame()
@@ -4551,7 +5836,6 @@ elif menu == "🧾 Customer Ledger":
             "📜 Audit Trail",
         ])
 
-        # --- TAB 1: Ledger & Delinquency Status ---
         with tab_ldg:
             df_del_all = build_delinquency_df(datetime.today().date())
             del_row = df_del_all[df_del_all["loan_id"] == lid] if not df_del_all.empty else pd.DataFrame()
@@ -4568,6 +5852,7 @@ elif menu == "🧾 Customer Ledger":
                             <tr><td class="lbl">Loan Type</td><td class="val">{lr['loan_product']}</td></tr>
                             <tr><td class="lbl">Tenor (Month)</td><td class="val">{int(lr['tenor_months'])}</td></tr>
                             <tr><td class="lbl">Disbursement Date</td><td class="val">{lr['disbursement_date']}</td></tr>
+                            <tr><td class="lbl">First Repayment Date</td><td class="val">{lr.get('first_repayment_date') or 'Auto (+1M)'}</td></tr>
                             <tr><td class="lbl">Maturity Date</td><td class="val">{lr['maturity_date']}</td></tr>
                         </table>
                     </div>
@@ -4586,21 +5871,13 @@ elif menu == "🧾 Customer Ledger":
                     d4.metric("Total Overdue (MMK)", f"{float(dr['total_overdue']):,.2f}")
                     st.caption(f"Overdue Principal: **{float(dr['overdue_principal']):,.2f}** | Overdue Interest: **{float(dr['overdue_interest']):,.2f}**")
 
-            # --- Repayment Appropriation Waterfall (ဦးစားပေး အစဉ်လိုက် ပေးချေရန်ရှိ) ---
             st.markdown("#### 💰 ပေးချေရန်ရှိ ဦးစားပေး အစဉ်လိုက် (Repayment Appropriation Waterfall)")
             df_pen_wf = load_penalty_log_df(lid)
 
-            # 1a & 1b) Penalty (3.5% p.a.) from penalty_calculation_log ONLY (Not in any GL/Ledger)
             pen_on_acc = round(float(df_pen_wf[df_pen_wf["base_type"] == "ACCRUED_INT"]["penalty_amount"].sum()), 2) if not df_pen_wf.empty else 0.0
             pen_on_prin = round(float(df_pen_wf[df_pen_wf["base_type"] == "OVERDUE_PRIN"]["penalty_amount"].sum()), 2) if not df_pen_wf.empty else 0.0
-
-            # 2) IIS — Suspended Interest (NPL ဖြစ်ပါက)
             iis_int_only = round(float(lr.get("suspended_interest_bal") or 0.0), 2)
-
-            # 3) Accrued Interest (Due Date ကျော် မဆပ်ရသေးသော အတိုး)
             acc_int_only = round(float(lr.get("accrued_interest_bal") or 0.0), 2)
-
-            # 4, 5, 6) Principal breakdown from delinquency dataframe & schedule
             p_os_wf = round(float(del_row.iloc[0]["principal_os"]), 2) if not del_row.empty else loan_amt
             ov_p_wf = round(float(del_row.iloc[0]["overdue_principal"]), 2) if not del_row.empty else 0.0
             cur_p_wf = round(float(del_row.iloc[0]["due_month_principal"]), 2) if not del_row.empty else 0.0
@@ -4624,9 +5901,9 @@ elif menu == "🧾 Customer Ledger":
 
             c_d1, c_d2 = st.columns(2)
             with c_d1:
-                ldg_from = st.date_input("From Date (optional)", value=None, key="ldg_from")
+                ldg_from = st.date_input("From Date (optional)", value=None, key="ldg_from", format="DD/MM/YYYY")
             with c_d2:
-                ldg_to = st.date_input("To Date (optional)", value=None, key="ldg_to")
+                ldg_to = st.date_input("To Date (optional)", value=None, key="ldg_to", format="DD/MM/YYYY")
 
             df_col = load_collections_df()
             approved_col = df_col[(df_col["status"] == "Approved") & (df_col["loan_id"] == lid)].copy() if not df_col.empty else pd.DataFrame()
@@ -4708,7 +5985,6 @@ elif menu == "🧾 Customer Ledger":
                 ]
                 render_collection_eslip(sel_ldg_eslip)
 
-        # --- TAB 2: CIF Detail (Applicant + Co-Applicant + Guarantors) ---
         with tab_cif:
             parties = [("Applicant (လျှောက်ထားသူ)", cid)]
             if app_row is not None:
@@ -4740,7 +6016,6 @@ elif menu == "🧾 Customer Ledger":
                         ]
                         st.dataframe(pd.DataFrame(items), use_container_width=True, hide_index=True)
 
-        # --- TAB 3: Loan Application, Limit & Collateral ---
         with tab_app:
             if app_row is None:
                 st.info(f"ဤ Loan ({lid}) နှင့် ချိတ်ဆက်ထားသော Loan Application (`{aid or '-'}`) မတွေ့ပါ။")
@@ -4764,9 +6039,8 @@ elif menu == "🧾 Customer Ledger":
                 ]
                 st.dataframe(pd.DataFrame(app_items), use_container_width=True, hide_index=True)
 
-        # --- TAB 4: Repayment Schedule ---
         with tab_sched:
-            conn = get_db_conn()
+            conn = sqlite3.connect(DB_PATH)
             df_sched = pd.read_sql_query(
                 "SELECT installment_no, due_date, principal_due, interest_due, total_due, ending_balance, status, paid_date FROM repayment_schedule WHERE loan_id=? ORDER BY installment_no ASC",
                 conn,
@@ -4783,7 +6057,6 @@ elif menu == "🧾 Customer Ledger":
                 })
                 st.dataframe(format_amounts_df(show_s), use_container_width=True, hide_index=True)
 
-        # --- TAB 5: Diary / Insurance ---
         with tab_diary:
             df_ld = load_diary_df()
             l_diary = df_ld[df_ld["loan_id"] == lid] if not df_ld.empty else pd.DataFrame()
@@ -4801,7 +6074,6 @@ elif menu == "🧾 Customer Ledger":
                     hide_index=True,
                 )
 
-        # --- TAB 6: Accrued Income Ledger ---
         with tab_acc:
             st.markdown(f"#### 📈 Accrued Income Ledger — `{lr['loan_ac_no']}` (Status: **{lr.get('accrual_status') or 'ACCRUAL'}**)")
             df_ac_l = load_accrued_ledger_df(lid)
@@ -4810,7 +6082,6 @@ elif menu == "🧾 Customer Ledger":
             else:
                 st.dataframe(format_amounts_df(df_ac_l[["trx_date", "entry_type", "dr_amount", "cr_amount", "balance", "remark"]]), use_container_width=True, hide_index=True)
 
-        # --- TAB 7: IIS Ledger (NPL) ---
         with tab_iis:
             st.markdown(f"#### ⚠️ Interest in Suspense (IIS) Ledger — `{lr['loan_ac_no']}`")
             df_ii_l = load_iis_ledger_df(lid)
@@ -4819,7 +6090,6 @@ elif menu == "🧾 Customer Ledger":
             else:
                 st.dataframe(format_amounts_df(df_ii_l[["trx_date", "entry_type", "dr_amount", "cr_amount", "balance", "remark"]]), use_container_width=True, hide_index=True)
 
-        # --- TAB 8: Penalty Breakdown (3.5% p.a. Bill Log) ---
         with tab_pen:
             st.markdown(f"#### 🧮 Penalty Calculation Breakdown (3.5% p.a.) — `{lr['loan_ac_no']}`")
             st.caption("ဒဏ်ကြေးများကို `Accrued Income Ledger` / `IIS Ledger` / `GL Journal` ထဲ မထည့်ဘဲ လာဆပ်ချိန် ကောက်ခံရန် **Bill Log သီးသန့်** အနေဖြင့် မှတ်တမ်းတင်ထားပါသည်။")
@@ -4851,7 +6121,6 @@ elif menu == "🧾 Customer Ledger":
                     "text/csv",
                 )
 
-        # --- TAB 9: Audit Trail ---
         with tab_audit:
             render_entity_audit_trail("Loan", lid, f"📜 Audit Trail for Loan {lid}")
             if aid:
@@ -4860,9 +6129,8 @@ elif menu == "🧾 Customer Ledger":
                 render_entity_audit_trail("CIF", cid, f"📜 Audit Trail for CIF {cid}")
 
 
-
 # ---------------------------------------------------------
-# PAGE: Ledger Listing (Monthly + Date Range Reconciliation)
+# PAGE: Ledger Listing
 # ---------------------------------------------------------
 elif menu == "📒 Ledger Listing":
     st.title("Ledger Listing (Reconciliation)")
@@ -4885,9 +6153,9 @@ elif menu == "📒 Ledger Listing":
     else:
         d1, d2 = st.columns(2)
         with d1:
-            ll_from = st.date_input("From Date", value=None, key="ll_from")
+            ll_from = st.date_input("From Date", value=None, key="ll_from", format="DD/MM/YYYY")
         with d2:
-            ll_to = st.date_input("To Date", value=None, key="ll_to")
+            ll_to = st.date_input("To Date", value=None, key="ll_to", format="DD/MM/YYYY")
         df_rec = build_range_reconciliation_df(ll_from, ll_to)
         export_tag = f"{ll_from or 'start'}_to_{ll_to or 'end'}"
 
@@ -4925,13 +6193,13 @@ elif menu == "📒 Ledger Listing":
 
 
 # ---------------------------------------------------------
-# PAGE: Collection Follow-up List (For Collection Team)
+# PAGE: Collection Follow-up List
 # ---------------------------------------------------------
 elif menu == "📞 Collection Follow-up List":
     st.title("Collection Follow-up List (Collection Team)")
     f1, f2 = st.columns([1, 2])
     with f1:
-        as_of_dt = st.date_input("As of Date", value=datetime.today(), key="cfu_asof")
+        as_of_dt = st.date_input("As of Date", value=datetime.today(), key="cfu_asof", format="DD/MM/YYYY")
     with f2:
         scope = st.radio(
             "Filter",
@@ -4998,7 +6266,143 @@ elif menu == "📞 Collection Follow-up List":
 
 
 # ---------------------------------------------------------
-# PAGE: Loan Diary & Alerts (Insurance, Maturity, Partial, License)
+# PAGE: Collection Received List (Reports & Lists)
+# ---------------------------------------------------------
+elif menu == "💵 Collection Received List":
+    st.title("💵 Collection Received List (ကောက်ခံရရှိမှု စာရင်း)")
+    st.caption("ကောက်ခံရရှိပြီးသား/တင်သွင်းထားသား Collection စာရင်းများကို Date Range, Status, Channel, Product အလိုက် စစ်ဆေးပြီး CSV / E-Slip ထုတ်ယူနိုင်ပါသည်။")
+
+    df_col = load_collections_df()
+    df_loans = load_loans_df()
+    if df_col.empty:
+        st.info("Collection မှတ်တမ်း မရှိသေးပါ။")
+    else:
+        prod_map = {}
+        if not df_loans.empty:
+            for _, lr in df_loans.iterrows():
+                prod_map[str(lr["loan_id"])] = str(lr.get("loan_product") or "-")
+
+        work = df_col.copy()
+        work["parsed_dt"] = work["trx_date"].apply(parse_date_safe)
+        work["loan_product"] = work["loan_id"].map(lambda x: prod_map.get(str(x), "-"))
+        work["total_calc"] = (
+            pd.to_numeric(work["cr_principal"], errors="coerce").fillna(0.0)
+            + pd.to_numeric(work["cr_interest"], errors="coerce").fillna(0.0)
+        ).round(2)
+
+        f1, f2, f3, f4 = st.columns(4)
+        with f1:
+            st_filter = st.selectbox("Status", ["Approved", "All", "Pending", "Rejected"], index=0, key="crl_status")
+        with f2:
+            ch_opts = ["All"] + sorted(work["channel"].dropna().astype(str).unique().tolist())
+            ch_filter = st.selectbox("Channel / Bank A/C", ch_opts, key="crl_channel")
+        with f3:
+            pr_opts = ["All"] + sorted(work["loan_product"].dropna().astype(str).unique().tolist())
+            pr_filter = st.selectbox("Loan Product", pr_opts, key="crl_prod")
+        with f4:
+            kw_crl = st.text_input("ရှာဖွေရန် (Loan A/C / Name / Trx ID)", key="crl_kw")
+
+        d1, d2 = st.columns(2)
+        with d1:
+            from_crl = st.date_input("From Date (optional)", value=None, key="crl_from", format="DD/MM/YYYY")
+        with d2:
+            to_crl = st.date_input("To Date (optional)", value=None, key="crl_to", format="DD/MM/YYYY")
+
+        view = work.copy()
+        if st_filter != "All":
+            view = view[view["status"] == st_filter]
+        if ch_filter != "All":
+            view = view[view["channel"].astype(str) == ch_filter]
+        if pr_filter != "All":
+            view = view[view["loan_product"].astype(str) == pr_filter]
+        if from_crl:
+            view = view[view["parsed_dt"].notna() & (view["parsed_dt"] >= from_crl)]
+        if to_crl:
+            view = view[view["parsed_dt"].notna() & (view["parsed_dt"] <= to_crl)]
+        if kw_crl.strip():
+            k = kw_crl.strip().lower()
+            view = view[
+                view["loan_ac_no"].astype(str).str.lower().str.contains(k, na=False)
+                | view["customer_name"].astype(str).str.lower().str.contains(k, na=False)
+                | view["trx_id"].astype(str).str.lower().str.contains(k, na=False)
+            ]
+
+        view = view.sort_values(by=["trx_date", "col_id"], ascending=[False, False])
+
+        tot_p = float(pd.to_numeric(view["cr_principal"], errors="coerce").fillna(0.0).sum()) if not view.empty else 0.0
+        tot_i = float(pd.to_numeric(view["cr_interest"], errors="coerce").fillna(0.0).sum()) if not view.empty else 0.0
+        tot_r = float(view["total_calc"].sum()) if not view.empty else 0.0
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Receipts Count", len(view))
+        m2.metric("Principal Collected (MMK)", f"{tot_p:,.2f}")
+        m3.metric("Interest Collected (MMK)", f"{tot_i:,.2f}")
+        m4.metric("Total Received (MMK)", f"{tot_r:,.2f}")
+
+        if view.empty:
+            st.info("ရွေးချယ်ထားသော Filter အတွက် Collection Received စာရင်း မရှိပါ။")
+        else:
+            show_crl = view[[
+                "col_id", "trx_date", "trx_id", "loan_ac_no", "customer_name",
+                "loan_product", "channel", "installment_no",
+                "cr_principal", "cr_interest", "total_calc",
+                "status", "created_by", "approved_by",
+            ]].rename(columns={
+                "col_id": "Receipt ID",
+                "trx_date": "Date",
+                "trx_id": "Trx ID",
+                "loan_ac_no": "Loan A/C",
+                "customer_name": "Customer",
+                "loan_product": "Product",
+                "channel": "Channel",
+                "installment_no": "Inst. No.",
+                "cr_principal": "Principal (MMK)",
+                "cr_interest": "Interest (MMK)",
+                "total_calc": "Total Received (MMK)",
+                "status": "Status",
+                "created_by": "Maker",
+                "approved_by": "Approved By",
+            })
+            show_crl_fmt = show_crl.copy()
+            for c_amt in ["Principal (MMK)", "Interest (MMK)", "Total Received (MMK)"]:
+                show_crl_fmt[c_amt] = show_crl_fmt[c_amt].apply(lambda x: f"{float(x or 0.0):,.2f}")
+            st.dataframe(show_crl_fmt, use_container_width=True, hide_index=True)
+
+            st.download_button(
+                "📥 Download Collection Received CSV",
+                show_crl.to_csv(index=False).encode("utf-8-sig"),
+                f"collection_received_{datetime.today().strftime('%Y-%m-%d')}.csv",
+                "text/csv",
+            )
+
+            with st.expander("📊 Channel-wise Summary (ဘဏ်/ငွေလက်ခံစာရင်းအလိုက် စုစုပေါင်း)", expanded=False):
+                ch_sum = (
+                    view.groupby("channel", as_index=False)
+                    .agg(
+                        Count=("col_id", "count"),
+                        Principal=("cr_principal", "sum"),
+                        Interest=("cr_interest", "sum"),
+                        Total=("total_calc", "sum"),
+                    )
+                    .sort_values(by="Total", ascending=False)
+                )
+                for col_n in ["Principal", "Interest", "Total"]:
+                    ch_sum[col_n] = ch_sum[col_n].apply(lambda x: f"{float(x or 0.0):,.2f}")
+                st.dataframe(ch_sum, use_container_width=True, hide_index=True)
+
+            app_view = view[view["status"] == "Approved"]
+            if not app_view.empty:
+                st.divider()
+                st.markdown("#### 🧾 E-Slip Preview / Print")
+                emap = {
+                    f"TMF-REC-{int(r['col_id']):06d} | {r['trx_date']} | {r['loan_ac_no']} - {r['customer_name']} | {float(r['total_calc']):,.2f} MMK": r
+                    for _, r in app_view.iterrows()
+                }
+                sel_es = emap[st.selectbox("E-Slip ထုတ်လိုသည့် Approved Receipt ရွေးပါ", list(emap.keys()), key="crl_eslip_sel")]
+                render_collection_eslip(sel_es)
+
+# ---------------------------------------------------------
+# PAGE: Loan Diary & Alerts
 # ---------------------------------------------------------
 elif menu == "📅 Loan Diary & Alerts":
     st.title("📅 Loan Diary & Compliance Alerts")
@@ -5011,7 +6415,7 @@ elif menu == "📅 Loan Diary & Alerts":
     with tab_alerts:
         c1, c2, c3 = st.columns([1, 1.5, 1.5])
         with c1:
-            as_of_dt = st.date_input("As of Date", value=datetime.today(), key="diary_asof")
+            as_of_dt = st.date_input("As of Date", value=datetime.today(), key="diary_asof", format="DD/MM/YYYY")
         with c2:
             cat_filter = st.selectbox(
                 "Category Filter",
@@ -5093,7 +6497,7 @@ elif menu == "📅 Loan Diary & Alerts":
                 )
                 d_title = st.text_input("အကြောင်းအရာ *", placeholder="ဥပမာ - Motor Insurance Renewal / ကညန လိုင်စင် / 1st Partial Payment")
             with c2:
-                d_due = st.date_input("သက်တမ်းကုန်ရက် / ပေးသွင်းရမည့်ရက် *", value=datetime.today())
+                d_due = st.date_input("သက်တမ်းကုန်ရက် / ပေးသွင်းရမည့်ရက် *", value=datetime.today(), format="DD/MM/YYYY")
                 d_ref = st.text_input("Policy No. / License No. / Ref")
                 d_amt = st.number_input("ပမာဏ (Sum Insured / Partial Amt MMK)", min_value=0.0, value=0.0, step=100000.0, format="%.2f")
             d_rem = st.text_input("Remark")
@@ -5106,7 +6510,7 @@ elif menu == "📅 Loan Diary & Alerts":
                     lid = str(lrow["loan_id"]) if lrow is not None else ""
                     lac = str(lrow["loan_ac_no"]) if lrow is not None else "-"
                     cname = str(lrow["customer_name"]) if lrow is not None else "General"
-                    conn = get_db_conn()
+                    conn = sqlite3.connect(DB_PATH)
                     cur = conn.cursor()
                     cur.execute(
                         """
@@ -5147,12 +6551,12 @@ elif menu == "📅 Loan Diary & Alerts":
                             r_new_ref = st.text_input("Policy / License / Grant No. (အသစ်)", value=str(sel_dr.get("ref_no") or ""))
                             r_new_amt = st.number_input("ပမာဏ (Sum Insured / Amount MMK)", min_value=0.0, value=float(sel_dr.get("amount") or 0.0), step=100000.0, format="%.2f")
                         with rc2:
-                            r_new_due = st.date_input("သက်တမ်းကုန်ရက်အသစ် *", value=old_due + relativedelta(years=1))
+                            r_new_due = st.date_input("သက်တမ်းကုန်ရက်အသစ် *", value=old_due + relativedelta(years=1), format="DD/MM/YYYY")
                             r_new_rem = st.text_input("Remark", value=f"Renewed from #{did}")
 
                         if st.form_submit_button("🔄 Confirm Renewal (အဟောင်းပိတ်ပြီး အသစ်သိမ်းမည်)", type="primary"):
                             now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            conn = get_db_conn()
+                            conn = sqlite3.connect(DB_PATH)
                             cur = conn.cursor()
                             cur.execute("UPDATE loan_diary SET status='Renewed' WHERE diary_id=?", (did,))
                             cur.execute(
@@ -5186,7 +6590,7 @@ elif menu == "📅 Loan Diary & Alerts":
                 b1, b2 = st.columns(2)
                 with b1:
                     if st.button("✅ Mark as Done / Renewed", type="primary", use_container_width=True):
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute("UPDATE loan_diary SET status='Done / Renewed' WHERE diary_id=?", (did,))
                         conn.commit()
                         conn.close()
@@ -5194,7 +6598,7 @@ elif menu == "📅 Loan Diary & Alerts":
                         st.rerun()
                 with b2:
                     if st.button("🗑️ Delete Diary Item", use_container_width=True):
-                        conn = get_db_conn()
+                        conn = sqlite3.connect(DB_PATH)
                         conn.execute("DELETE FROM loan_diary WHERE diary_id=?", (did,))
                         conn.commit()
                         conn.close()
@@ -5203,13 +6607,13 @@ elif menu == "📅 Loan Diary & Alerts":
 
 
 # ---------------------------------------------------------
-# PAGE: Loan Classification / Aging Report (CBM Standard)
+# PAGE: Loan Classification / Aging Report
 # ---------------------------------------------------------
 elif menu == "📊 Loan Classification / Aging":
     st.title("Loan Classification / Aging & NPL Report")
     c1, c2, c3 = st.columns(3)
     with c1:
-        aging_dt = st.date_input("As of Date (Reporting Date)", value=datetime.today(), key="age_asof")
+        aging_dt = st.date_input("As of Date (Reporting Date)", value=datetime.today(), key="age_asof", format="DD/MM/YYYY")
     with c2:
         cls_filter = st.selectbox(
             "Classification Filter",
@@ -5318,13 +6722,13 @@ elif menu == "📊 Loan Classification / Aging":
 
 
 # ---------------------------------------------------------
-# PAGE: CBM Reports (Sector-wise, Collateral-wise, Portfolio Register)
+# PAGE: CBM Reports
 # ---------------------------------------------------------
 elif menu == "🏛️ Sector-wise Loan Portfolio":
     st.title("Sector-wise Loan Portfolio (လုပ်ငန်းကဏ္ဍအလိုက် ချေးငွေထုတ်ချေးမှု)")
     c1, c2 = st.columns(2)
     with c1:
-        p1_dt = st.date_input("As of Date", value=datetime.today(), key="p1_asof")
+        p1_dt = st.date_input("As of Date", value=datetime.today(), key="p1_asof", format="DD/MM/YYYY")
     with c2:
         p1_unit = st.radio("Unit", ["ကျပ်သန်း (÷ 1,000,000)", "ကျပ်အပြည့် (MMK)"], horizontal=True, key="p1_unit")
     div_val = 1_000_000.0 if p1_unit.startswith("ကျပ်သန်း") else 1.0
@@ -5359,7 +6763,7 @@ elif menu == "🏛️ Collateral-wise Loan Portfolio":
     st.title("Collateral-wise Loan Portfolio (အာမခံအမျိုးအစားအလိုက် ချေးငွေထုတ်ချေးမှု)")
     c1, c2 = st.columns(2)
     with c1:
-        p2_dt = st.date_input("As of Date", value=datetime.today(), key="p2_asof")
+        p2_dt = st.date_input("As of Date", value=datetime.today(), key="p2_asof", format="DD/MM/YYYY")
     with c2:
         p2_unit = st.radio("Unit", ["ကျပ်သန်း (÷ 1,000,000)", "ကျပ်အပြည့် (MMK)"], horizontal=True, key="p2_unit")
     div_val = 1_000_000.0 if p2_unit.startswith("ကျပ်သန်း") else 1.0
@@ -5394,7 +6798,7 @@ elif menu == "🏛️ Loan Portfolio Register":
     st.title("Loan Portfolio Register (ချေးငွေစာရင်း အသေးစိတ်)")
     c1, c2 = st.columns(2)
     with c1:
-        p3_dt = st.date_input("As of Date", value=datetime.today(), key="p3_asof")
+        p3_dt = st.date_input("As of Date", value=datetime.today(), key="p3_asof", format="DD/MM/YYYY")
     with c2:
         p3_unit = st.radio("Unit", ["ကျပ်သန်း (÷ 1,000,000)", "ကျပ်အပြည့် (MMK)"], horizontal=True, key="p3_unit")
     div_val = 1_000_000.0 if p3_unit.startswith("ကျပ်သန်း") else 1.0
@@ -5458,9 +6862,9 @@ elif menu == "📋 Loan Application List":
 
         d1, d2 = st.columns(2)
         with d1:
-            app_from = st.date_input("From Date (Application)", value=None, key="app_list_from")
+            app_from = st.date_input("From Date (Application)", value=None, key="app_list_from", format="DD/MM/YYYY")
         with d2:
-            app_to = st.date_input("To Date (Application)", value=None, key="app_list_to")
+            app_to = st.date_input("To Date (Application)", value=None, key="app_list_to", format="DD/MM/YYYY")
 
         filt = df_apps.copy()
         if sel_status != "All":
@@ -5513,9 +6917,9 @@ elif menu == "📃 Loan Approved List":
 
         d1, d2 = st.columns(2)
         with d1:
-            from_dt = st.date_input("From Date (Disbursement)", value=None, key="lal_from")
+            from_dt = st.date_input("From Date (Disbursement)", value=None, key="lal_from", format="DD/MM/YYYY")
         with d2:
-            to_dt = st.date_input("To Date (Disbursement)", value=None, key="lal_to")
+            to_dt = st.date_input("To Date (Disbursement)", value=None, key="lal_to", format="DD/MM/YYYY")
 
         filt = df_approved_loans.copy()
         if sel_prod != "All":
@@ -5550,7 +6954,7 @@ elif menu == "📃 Loan Approved List":
             render_entity_audit_trail("Loan", sel_l.split(" (")[0], f"📜 Audit Trail for {sel_l}")
 
 # ---------------------------------------------------------
-# PAGE: EOD & IIS GL Ledger (Accrued Income + 3.5% p.a. Penalty + NPL/IIS)
+# PAGE: EOD & IIS GL Ledger
 # ---------------------------------------------------------
 elif menu == "⚙️ EOD & IIS GL Ledger":
     st.title("⚙️ EOD Batch & IIS GL Ledger")
@@ -5570,11 +6974,11 @@ elif menu == "⚙️ EOD & IIS GL Ledger":
         )
         c1, c2 = st.columns(2)
         with c1:
-            eod_date = st.date_input("EOD Processing Date *", value=datetime.today(), key="eod_run_dt")
+            eod_date = st.date_input("EOD Processing Date *", value=datetime.today(), key="eod_run_dt", format="DD/MM/YYYY")
         with c2:
             pen_rate = st.number_input("Overdue Penalty Rate (% p.a.)", min_value=0.0, value=3.5, step=0.1, key="eod_pen_rate")
 
-        if st.button("▶️ Run EOD Accrual, Penalty & NPL/IIS Check", type="primary", use_container_width=True):
+        if st.button("▶️ Run EOD Accrual, Penalty & NPL/IIS Check", type="primary", use_container_width=True, disabled=IS_AUDITOR or (not CAN_FIN_APPROVE)):
             cnt_p, cnt_npl, sum_reg, sum_pen = run_eod_accrual_and_iis(eod_date, CURRENT_USER, penalty_rate_annual=pen_rate)
             log_audit(CURRENT_USER, CURRENT_ROLE, "RUN_EOD", "EOD", eod_date.strftime("%Y-%m-%d"), f"Processed={cnt_p}, NPL_Triggered={cnt_npl}, RegInt={sum_reg:,.2f}, Penalty={sum_pen:,.2f}")
             st.success(
@@ -5616,7 +7020,7 @@ elif menu == "⚙️ EOD & IIS GL Ledger":
 
 elif menu == "📜 Audit Trail":
     st.title("Audit Trail (လုပ်ဆောင်မှု မှတ်တမ်းအားလုံး)")
-    conn = get_db_conn()
+    conn = sqlite3.connect(DB_PATH)
     df_audit = pd.read_sql_query("SELECT audit_id, timestamp, username, role, action, entity_type, entity_id, details FROM audit_trail ORDER BY audit_id DESC", conn)
     conn.close()
 
@@ -5668,9 +7072,1559 @@ elif menu == "🔑 Change Password":
             elif new_pw1 != new_pw2:
                 st.error("Password အသစ် နှစ်ခု မတူညီပါ။")
             else:
-                conn = get_db_conn()
+                conn = sqlite3.connect(DB_PATH)
                 conn.execute("UPDATE users SET password_hash=? WHERE username=?", (hash_password(new_pw1), CURRENT_USER))
                 conn.commit()
                 conn.close()
                 log_audit(CURRENT_USER, CURRENT_ROLE, "CHANGE_PASSWORD", "User", CURRENT_USER, "User changed own password")
                 st.success("Password အောင်မြင်စွာ ပြောင်းလဲပြီးပါပြီ။")
+
+
+# ---------------------------------------------------------
+# FINANCE PAGES: COA CRUD + JV (Manual & CSV) + 6 Excel-Style Reports
+# ---------------------------------------------------------
+elif menu == "🏦 COA Management":
+    st.title("🏦 Chart of Accounts (COA) Management")
+    st.caption("စာရင်းခေါင်းစဉ်အသစ်များ ထပ်တိုးခြင်း၊ ပြင်ဆင်ခြင်း၊ ပိတ်/ဖွင့်ခြင်းနှင့် CSV Bulk Import ပြုလုပ်နိုင်ပါသည်။")
+
+    tab_coa_list, tab_coa_add, tab_coa_imp = st.tabs([
+        "📋 COA Master & Edit",
+        "➕ Add New Account",
+        "📥 Import COA (CSV / XLSX)",
+    ])
+
+    with tab_coa_list:
+        df_coa = load_coa_df(active_only=False)
+        if df_coa.empty:
+            st.info("COA စာရင်း မရှိသေးပါ။")
+        else:
+            f1, f2 = st.columns([1, 2])
+            with f1:
+                stmt_f = st.selectbox("Statement Filter", ["All", "BS", "PL"], key="coa_stmt_f")
+            with f2:
+                kw_coa = st.text_input("ရှာဖွေရန် (Code / Group / Detail)", key="coa_kw")
+
+            view_coa = df_coa.sort_values(by=["coa_id"], ascending=[True]).copy()
+            view_coa.insert(0, "NO.", range(1, len(view_coa) + 1))
+            if stmt_f != "All":
+                view_coa = view_coa[view_coa["statement"] == stmt_f]
+            if kw_coa.strip():
+                k = kw_coa.strip().lower()
+                view_coa = view_coa[
+                    view_coa["code"].astype(str).str.lower().str.contains(k, na=False)
+                    | view_coa["ac_group"].astype(str).str.lower().str.contains(k, na=False)
+                    | view_coa["ac_detail"].astype(str).str.lower().str.contains(k, na=False)
+                ]
+            view_coa["NO."] = range(1, len(view_coa) + 1)
+            coa_cols = [c for c in ["NO.", "ac_group", "code", "ac_detail", "ac_type", "statement", "normal_side", "opening_balance", "is_active"] if c in view_coa.columns]
+            st.dataframe(view_coa[coa_cols], use_container_width=True, hide_index=True)
+            st.download_button(
+                "📥 Download COA CSV",
+                view_coa.to_csv(index=False).encode("utf-8-sig"),
+                "tmf_coa_master.csv",
+                "text/csv",
+            )
+
+            st.divider()
+            coa_map = {f"{r['code']} - {r['ac_detail']} ({r['statement']}/{r['normal_side']})": r for _, r in df_coa.iterrows()}
+            sel_coa = coa_map[st.selectbox("ပြင်ဆင်/ပိတ် လိုသည့် Account ရွေးပါ", list(coa_map.keys()), key="coa_edit_sel")]
+            cid_coa = int(sel_coa["coa_id"])
+
+            grp_opts = sorted({str(x).strip() for x in df_coa["ac_group"].dropna() if str(x).strip()})
+            type_opts = sorted({str(x).strip() for x in df_coa["ac_type"].dropna() if str(x).strip()})
+            cur_grp = str(sel_coa["ac_group"]).strip()
+            cur_typ = str(sel_coa["ac_type"]).strip()
+            grp_choices = grp_opts + ["➕ Custom Group..."]
+            type_choices = type_opts + ["➕ Custom Type..."]
+
+            with st.container(border=True):
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    g_idx = grp_choices.index(cur_grp) if cur_grp in grp_choices else len(grp_choices) - 1
+                    g_sel = st.selectbox("A/C Group *", grp_choices, index=g_idx, key=f"coagsel_{cid_coa}")
+                    e_grp = st.text_input("New A/C Group", value=cur_grp, key=f"coag_{cid_coa}") if g_sel == "➕ Custom Group..." else g_sel
+                    e_code = st.text_input("Code *", value=str(sel_coa["code"]), key=f"coac_{cid_coa}")
+                with c2:
+                    t_idx = type_choices.index(cur_typ) if cur_typ in type_choices else len(type_choices) - 1
+                    t_sel = st.selectbox("Type *", type_choices, index=t_idx, key=f"coatsel_{cid_coa}")
+                    e_type = st.text_input("New Type", value=cur_typ, key=f"coat_{cid_coa}") if t_sel == "➕ Custom Type..." else t_sel
+                    e_stmt = st.selectbox("BS / PL *", ["BS", "PL"], index=0 if sel_coa["statement"] == "BS" else 1, key=f"coas_{cid_coa}")
+                with c3:
+                    e_ns = st.selectbox("Normal Side *", ["Dr", "Cr"], index=0 if sel_coa["normal_side"] == "Dr" else 1, key=f"coan_{cid_coa}")
+                    e_det = st.text_input("A/C Detail *", value=str(sel_coa["ac_detail"]), key=f"coad_{cid_coa}")
+
+                e_ob = st.number_input(
+                    "Opening Balance (MMK)",
+                    value=float(sel_coa.get("opening_balance") or 0.0),
+                    step=1000.0,
+                    format="%.2f",
+                    key=f"coaob_{cid_coa}",
+                )
+
+                b1, b2 = st.columns(2)
+                with b1:
+                    if st.button("💾 Save COA Changes", type="primary", use_container_width=True, key=f"coa_save_{cid_coa}", disabled=IS_AUDITOR or (not CAN_FIN_ENTRY)):
+                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                        conn.execute(
+                            """
+                            UPDATE coa_master
+                            SET ac_group=?, code=?, ac_type=?, statement=?, normal_side=?, ac_detail=?, opening_balance=?
+                            WHERE coa_id=?
+                            """,
+                            (str(e_grp).strip(), e_code.strip(), str(e_type).strip(), e_stmt, e_ns, e_det.strip(), round(float(e_ob), 2), cid_coa),
+                        )
+                        conn.commit()
+                        conn.close()
+                        log_audit(CURRENT_USER, CURRENT_ROLE, "UPDATE_COA", "COA", e_code.strip(), f"{e_det.strip()} ({e_stmt}/{e_ns}) | OB={e_ob:,.2f}")
+                        st.success(f"COA `{e_code.strip()}` ပြင်ဆင်ပြီးပါပြီ။")
+                        st.rerun()
+                with b2:
+                    cur_act = int(sel_coa["is_active"])
+                    if st.button("Deactivate (ပိတ်မည်)" if cur_act == 1 else "Activate (ပြန်ဖွင့်မည်)", use_container_width=True, key=f"coa_tog_{cid_coa}", disabled=IS_AUDITOR or (not CAN_FIN_APPROVE)):
+                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                        conn.execute("UPDATE coa_master SET is_active=? WHERE coa_id=?", (0 if cur_act == 1 else 1, cid_coa))
+                        conn.commit()
+                        conn.close()
+                        log_audit(CURRENT_USER, CURRENT_ROLE, "TOGGLE_COA", "COA", str(sel_coa["code"]), f"is_active={0 if cur_act == 1 else 1}")
+                        st.rerun()
+
+                with st.expander("🗑️ Delete Account Code (လုံးဝမှားသွားပြီး အသုံးမပြုရသေးပါက)", expanded=False):
+                    del_code_str = str(sel_coa["code"]).strip()
+                    del_confirm = st.checkbox(f"`{del_code_str} - {sel_coa['ac_detail']}` ကို အပြီးဖျက်ရန် အတည်ပြုပါ", key=f"coa_del_chk_{cid_coa}")
+                    del_reason = st.text_input("ဖျက်ရသည့် အကြောင်းအရင်း (Delete Reason)", key=f"coa_del_rsn_{cid_coa}")
+                    if st.button("🗑️ Delete COA Permanently", key=f"coa_del_btn_{cid_coa}", disabled=(not del_confirm) or IS_AUDITOR or (not CAN_FIN_APPROVE)):
+                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                        cur = conn.cursor()
+                        used_gl = cur.execute(
+                            "SELECT COUNT(*) FROM gl_journal_entries WHERE dr_account LIKE ? OR cr_account LIKE ? OR loan_id=?",
+                            (f"{del_code_str} %", f"{del_code_str} %", del_code_str),
+                        ).fetchone()[0]
+                        used_jv = cur.execute(
+                            "SELECT COUNT(*) FROM jv_upload_entries WHERE account_code=?",
+                            (del_code_str,),
+                        ).fetchone()[0]
+                        if used_gl > 0 or used_jv > 0:
+                            conn.close()
+                            st.error(
+                                f"ဖျက်လို့ မရပါ။ `{del_code_str}` ကို GL ({used_gl} ကြောင်း) / JV ({used_jv} ကြောင်း) ထဲမှာ "
+                                f"အသုံးပြုပြီးသား ဖြစ်နေပါသည်။ အပေါ်က **Deactivate (ပိတ်မည်)** ကိုသာ သုံးပါ။"
+                            )
+                        else:
+                            cur.execute("DELETE FROM coa_master WHERE coa_id=?", (cid_coa,))
+                            conn.commit()
+                            conn.close()
+                            log_audit(CURRENT_USER, CURRENT_ROLE, "DELETE_COA", "COA", del_code_str, f"Deleted unused COA | Reason: {del_reason.strip()}")
+                            st.success(f"`{del_code_str}` ကို အပြီးဖျက်ပြီးပါပြီ။")
+                            st.rerun()
+
+    with tab_coa_add:
+        df_coa_add = load_coa_df(active_only=False)
+        grp_opts_add = sorted({str(x).strip() for x in df_coa_add["ac_group"].dropna() if str(x).strip()}) if not df_coa_add.empty else []
+        type_opts_add = sorted({str(x).strip() for x in df_coa_add["ac_type"].dropna() if str(x).strip()}) if not df_coa_add.empty else []
+
+        g_col, t_col = st.columns(2)
+        with g_col:
+            grp_sel_add = st.selectbox("Existing A/C Group (ရွေးရန်)", ["➕ Custom Group..."] + grp_opts_add, index=1 if grp_opts_add else 0, key="coa_add_grp_sel")
+        with t_col:
+            type_sel_add = st.selectbox("Existing Type (ရွေးရန်)", ["➕ Custom Type..."] + type_opts_add, index=1 if type_opts_add else 0, key="coa_add_type_sel")
+
+        s_col, ns_col = st.columns(2)
+        with s_col:
+            n_stmt = st.selectbox("Statement (BS / PL) *", ["BS", "PL"], key="coa_add_stmt")
+        with ns_col:
+            n_ns = st.selectbox("Normal Side (Dr / Cr) *", ["Dr", "Cr"], key="coa_add_ns")
+
+        suggested_code = suggest_next_coa_code(
+            "" if grp_sel_add == "➕ Custom Group..." else grp_sel_add,
+            statement=n_stmt,
+            normal_side=n_ns,
+        )
+
+        with st.form("coa_add_form", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            with c1:
+                n_grp = st.text_input("A/C Group *", placeholder="ဥပမာ - Cash at Bank") if grp_sel_add == "➕ Custom Group..." else grp_sel_add
+                n_code = st.text_input("Account Code (Auto-suggested — ပြင်လို့ရသည်) *", value=suggested_code)
+            with c2:
+                n_type = st.text_input("Type *", placeholder="ဥပမာ - Current Assets / Income") if type_sel_add == "➕ Custom Type..." else type_sel_add
+                n_det = st.text_input("A/C Detail *", placeholder="ဥပမာ - KBZ Bank - 123456")
+            n_ob = st.number_input("Opening Balance (MMK)", value=0.0, step=1000.0, format="%.2f")
+            if st.form_submit_button("➕ Add Account", type="primary", disabled=IS_AUDITOR or (not CAN_FIN_ENTRY)):
+                if not str(n_grp).strip() or not n_code.strip() or not n_det.strip():
+                    st.warning("Group, Code နဲ့ Detail ကို မဖြစ်မနေ ဖြည့်ပါ။")
+                else:
+                    try:
+                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                        conn.execute(
+                            """
+                            INSERT INTO coa_master (ac_group, code, ac_type, statement, normal_side, ac_detail, opening_balance, is_active, created_by, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                            """,
+                            (str(n_grp).strip(), n_code.strip(), str(n_type).strip() or n_stmt, n_stmt, n_ns, n_det.strip(), round(float(n_ob), 2), CURRENT_USER, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                        )
+                        conn.commit()
+                        conn.close()
+                        log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_COA", "COA", n_code.strip(), f"{n_det.strip()} ({n_stmt}/{n_ns}) | OB={n_ob:,.2f}")
+                        st.success(f"COA `{n_code.strip()}` - {n_det.strip()} ကို ထည့်ပြီးပါပြီ။")
+                        st.rerun()
+                    except sqlite3.IntegrityError:
+                        st.error("ဤ Account Code ရှိပြီးသား ဖြစ်နေပါသည်။")
+
+    with tab_coa_imp:
+        tmpl_coa = pd.DataFrame([
+            {"code": "1440151", "opening_balance": 50000000.0, "normal_side": "Dr", "ac_group": "Cash at Bank", "ac_type": "Current Assets", "statement": "BS", "ac_detail": "AYA YGN TMF (SS) - 40036198038"},
+            {"code": "20101001", "opening_balance": 50000000.0, "normal_side": "Cr", "ac_group": "Capital", "ac_type": "Equity", "statement": "BS", "ac_detail": "Advance Capital"},
+        ])
+        st.download_button("📄 Download COA Template CSV", tmpl_coa.to_csv(index=False).encode("utf-8-sig"), "coa_opening_balance_template.csv", "text/csv")
+        up_ob_csv = st.file_uploader("Upload CSV (code, opening_balance)", type=["csv"], key="coa_ob_csv_uploader")
+        if up_ob_csv is not None:
+            df_up = pd.read_csv(up_ob_csv, dtype={"code": str})
+            df_up.columns = [c.strip().lower() for c in df_up.columns]
+            st.dataframe(df_up.head(30), use_container_width=True, hide_index=True)
+            if st.button("✅ Apply CSV Opening Balance", type="primary", key="apply_coa_ob_csv_btn", disabled=IS_AUDITOR or (not CAN_FIN_ENTRY)):
+                conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                cur = conn.cursor()
+                updated_cnt = 0
+                for _, r in df_up.iterrows():
+                    code = str(r.get("code") or "").strip()
+                    if not code:
+                        continue
+                    ob_val = round(float(pd.to_numeric(r.get("opening_balance"), errors="coerce") or 0.0), 2)
+                    if cur.execute("SELECT 1 FROM coa_master WHERE code=?", (code,)).fetchone():
+                        cur.execute("UPDATE coa_master SET opening_balance=? WHERE code=?", (ob_val, code))
+                        updated_cnt += 1
+                conn.commit()
+                conn.close()
+                st.success(f"Updated {updated_cnt} account(s).")
+                st.rerun()
+
+
+elif menu == "📤 JV CSV Upload":
+    if IS_AUDITOR:
+        st.info("🔍 Read-Only Auditor: JV ကြည့်ရှုရန်သာ ခွင့်ပြုပါသည် (Entry / Upload / Delete ပိတ်ထားပါသည်)။")
+        st.stop()
+    st.title("📤 JV Entry & Edit/Delete")
+    st.caption("Multi-Line Voucher Entry (1-to-1, 1-to-Many, Many-to-1, Many-to-Many)၊ A/C Code/Name နှစ်မျိုးလုံးဖြင့် CSV/Excel Upload နှင့် Error အသေးစိတ် စစ်ဆေးခြင်း။")
+
+    tab_multi, tab_quick, tab_csv, tab_manage_jv = st.tabs([
+        "🧾 Multi-Line Voucher Entry (1-M / M-1 / M-M)",
+        "⚡ Quick Single-Line Entry (Dr → Cr)",
+        "📥 CSV / Excel Upload (Code or Name)",
+        "✏️ Edit / Delete Entries",
+    ])
+
+    df_coa_chk = load_coa_df(active_only=True)
+    coa_lookup = {str(r["code"]).strip(): str(r["ac_detail"]).strip() for _, r in df_coa_chk.iterrows()}
+    coa_choices = [f"{code} - {detail}" for code, detail in coa_lookup.items()]
+
+    name_to_codes = {}
+    for _, cr in df_coa_chk.iterrows():
+        c_str = str(cr["code"]).strip()
+        n_key = str(cr["ac_detail"]).strip().lower()
+        name_to_codes.setdefault(n_key, []).append(c_str)
+
+    def _resolve_jv_account(row_obj):
+        raw_code = str(row_obj.get("account_code") or "").strip() if "account_code" in row_obj.index and pd.notna(row_obj.get("account_code")) else ""
+        if raw_code in coa_lookup:
+            return raw_code, coa_lookup[raw_code], ""
+        raw_name = ""
+        for col_k in ("account_name", "a/c name", "ac_name", "account", "ac_detail"):
+            if col_k in row_obj.index and pd.notna(row_obj.get(col_k)) and str(row_obj.get(col_k)).strip():
+                raw_name = str(row_obj.get(col_k)).strip()
+                break
+        if not raw_name and raw_code:
+            raw_name = raw_code
+        if not raw_name:
+            return "", "", "Account Code / A/C Name အလွတ်ဖြစ်နေပါသည်"
+        n_key = raw_name.lower()
+        if n_key in name_to_codes:
+            matches = name_to_codes[n_key]
+            if len(matches) == 1:
+                return matches[0], coa_lookup[matches[0]], ""
+            return "", "", f"A/C Name '{raw_name}' သည် Code ({', '.join(matches)}) များစွာနှင့် တူနေပါသည်"
+        # Substring fallback if unique
+        sub_matches = [c for c, nm in coa_lookup.items() if n_key in nm.lower()]
+        if len(sub_matches) == 1:
+            return sub_matches[0], coa_lookup[sub_matches[0]], ""
+        return "", "", f"COA ထဲတွင် မရှိသော Account: '{raw_code or raw_name}'"
+
+    dr_cat_opts = [
+        "All",
+        "Expenses",
+        "Asset / Receivable",
+        "Fixed Assets",
+        "Cash & Bank",
+        "Liability / Equity",
+        "Income",
+    ]
+    cr_cat_opts = [
+        "Cash & Bank (Default)",
+        "All",
+        "Liability / Equity",
+        "Income",
+        "Asset / Receivable",
+        "Expenses",
+    ]
+
+    def _filter_coa_short(df_c, cat_sel, is_cr=False):
+        if df_c.empty:
+            return []
+        if cat_sel == "All":
+            sub = df_c
+        elif is_cr and cat_sel == "Cash & Bank (Default)":
+            sub = df_c[df_c["ac_group"].isin(["Cash In Hand", "Cash at Bank"])]
+        elif cat_sel == "Expenses":
+            sub = df_c[(df_c["statement"] == "PL") & (df_c["normal_side"] == "Dr")]
+        elif cat_sel == "Income":
+            sub = df_c[(df_c["statement"] == "PL") & (df_c["normal_side"] == "Cr")]
+        elif cat_sel == "Asset / Receivable":
+            sub = df_c[df_c["ac_group"].astype(str).str.contains("Receivable|Asset|Prepaid|Advance", case=False, na=False)]
+        elif cat_sel == "Fixed Assets":
+            sub = df_c[df_c["ac_group"].astype(str).str.contains("Fixed Assets|Depreciation", case=False, na=False)]
+        elif cat_sel == "Cash & Bank":
+            sub = df_c[df_c["ac_group"].isin(["Cash In Hand", "Cash at Bank"])]
+        elif cat_sel == "Liability / Equity":
+            sub = df_c[df_c["ac_type"].astype(str).str.contains("Liabilities|Equity|Payable", case=False, na=False)]
+        else:
+            sub = df_c
+        opts = [f"{str(r['code']).strip()} - {str(r['ac_detail']).strip()}" for _, r in sub.iterrows()]
+        return opts if opts else coa_choices
+
+    # ---- TAB 1: Multi-Line Voucher Entry (1-to-1, 1-to-Many, Many-to-1, Many-to-Many) ----
+    with tab_multi:
+        st.markdown("##### Voucher တစ်ခုတည်းတွင် Debit / Credit အကြောင်းအရေအတွက် စိတ်ကြိုက် ထည့်သွင်းနိုင်ပါသည်")
+        mc1, mc2, mc3 = st.columns([1, 1, 2])
+        with mc1:
+            m_date = st.date_input("Voucher Date *", value=datetime.today(), key="mjv_date", format="DD/MM/YYYY")
+        with mc2:
+            m_vno = st.text_input("Txn No. (Auto)", value=generate_next_txn_no(m_date.strftime("%Y-%m-%d")), disabled=True, key="mjv_vno")
+        with mc3:
+            m_narr = st.text_input("Voucher Narration *", placeholder="ဥပမာ - လစာနှင့် ရုံးအသုံးစရိတ်များ ပေးချေခြင်း", key="mjv_narr")
+
+        if "mjv_lines" not in st.session_state:
+            st.session_state["mjv_lines"] = [
+                {"side": "Dr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""},
+                {"side": "Cr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""},
+            ]
+
+        ab1, ab2, ab3, _ = st.columns([1, 1, 1, 3])
+        with ab1:
+            if st.button("➕ Add Dr Line", key="mjv_add_dr", use_container_width=True):
+                st.session_state["mjv_lines"].append({"side": "Dr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""})
+                st.rerun()
+        with ab2:
+            if st.button("➕ Add Cr Line", key="mjv_add_cr", use_container_width=True):
+                st.session_state["mjv_lines"].append({"side": "Cr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""})
+                st.rerun()
+        with ab3:
+            if st.button("🔄 Reset Lines", key="mjv_reset", use_container_width=True):
+                st.session_state["mjv_lines"] = [
+                    {"side": "Dr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""},
+                    {"side": "Cr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""},
+                ]
+                st.rerun()
+
+        del_idx = None
+        tot_m_dr = 0.0
+        tot_m_cr = 0.0
+        for idx_l, ln in enumerate(st.session_state["mjv_lines"]):
+            lc1, lc2, lc3, lc4, lc5 = st.columns([0.8, 3.0, 1.4, 2.0, 0.5])
+            with lc1:
+                ln["side"] = st.selectbox(
+                    "Side", ["Dr", "Cr"],
+                    index=0 if ln.get("side", "Dr") == "Dr" else 1,
+                    key=f"mjv_side_{idx_l}",
+                    label_visibility="collapsed",
+                )
+            with lc2:
+                cur_acc = ln.get("account", "")
+                a_idx = coa_choices.index(cur_acc) if cur_acc in coa_choices else 0
+                ln["account"] = st.selectbox(
+                    "Account", coa_choices, index=a_idx,
+                    key=f"mjv_acc_{idx_l}",
+                    label_visibility="collapsed",
+                )
+            with lc3:
+                ln["amount"] = st.number_input(
+                    "Amount", min_value=0.0, value=float(ln.get("amount") or 0.0),
+                    step=1000.0, format="%.2f",
+                    key=f"mjv_amt_{idx_l}",
+                    label_visibility="collapsed",
+                )
+            with lc4:
+                ln["line_narr"] = st.text_input(
+                    "Line Note", value=str(ln.get("line_narr") or ""),
+                    placeholder="Line note (optional)",
+                    key=f"mjv_ln_{idx_l}",
+                    label_visibility="collapsed",
+                )
+            with lc5:
+                if len(st.session_state["mjv_lines"]) > 2:
+                    if st.button("✖", key=f"mjv_del_{idx_l}"):
+                        del_idx = idx_l
+            if ln["side"] == "Dr":
+                tot_m_dr += float(ln["amount"] or 0.0)
+            else:
+                tot_m_cr += float(ln["amount"] or 0.0)
+
+        if del_idx is not None:
+            st.session_state["mjv_lines"].pop(del_idx)
+            st.rerun()
+
+        diff_m = round(tot_m_dr - tot_m_cr, 2)
+        km1, km2, km3 = st.columns(3)
+        km1.metric("Total Dr (MMK)", f"{tot_m_dr:,.2f}")
+        km2.metric("Total Cr (MMK)", f"{tot_m_cr:,.2f}")
+        km3.metric("Difference (Dr - Cr)", f"{diff_m:,.2f}")
+
+        is_m_ready = (tot_m_dr > 0) and (abs(diff_m) < 0.01) and bool(m_narr.strip())
+        if st.button("💾 Submit Multi-Line Voucher (Pending)", type="primary", disabled=not is_m_ready, key="mjv_save_btn"):
+            batch_id = f"MJV-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+            now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            rows_to_ins = []
+            for ln in st.session_state["mjv_lines"]:
+                amt_v = round(float(ln["amount"] or 0.0), 2)
+                if amt_v <= 0:
+                    continue
+                acc_code, acc_name = ln["account"].split(" - ", 1)
+                dr_v = amt_v if ln["side"] == "Dr" else 0.0
+                cr_v = amt_v if ln["side"] == "Cr" else 0.0
+                note_v = ln["line_narr"].strip() or m_narr.strip()
+                rows_to_ins.append((
+                    batch_id, m_vno.strip(), m_date.strftime("%Y-%m-%d"),
+                    acc_code.strip(), acc_name.strip(), dr_v, cr_v, note_v,
+                    "Pending", CURRENT_USER, now_s,
+                ))
+            conn = sqlite3.connect(DB_PATH, timeout=30.0)
+            cur = conn.cursor()
+            cur.executemany(
+                """
+                INSERT INTO jv_upload_entries (
+                    batch_id, voucher_no, jv_date, account_code, account_name,
+                    dr_amount, cr_amount, narration, status, uploaded_by, uploaded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_ins,
+            )
+            conn.commit()
+            conn.close()
+            log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_MULTI_JV", "JV", batch_id, f"{m_vno.strip()} Lines={len(rows_to_ins)} Dr={tot_m_dr:,.2f} Cr={tot_m_cr:,.2f}")
+            st.success(f"Multi-Line Voucher (`{batch_id}`) — {len(rows_to_ins)} lines ကို Pending အဖြစ် သိမ်းပြီးပါပြီ။")
+            st.session_state["mjv_lines"] = [
+                {"side": "Dr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""},
+                {"side": "Cr", "account": coa_choices[0] if coa_choices else "", "amount": 0.0, "line_narr": ""},
+            ]
+            st.rerun()
+
+    # ---- TAB 2: Quick Single-Line Entry ----
+    with tab_quick:
+        st.markdown("##### ဥပမာ — စာအုပ် ၁ အုပ်ဝယ် ၁,၀၀၀ ⇒ Dr: Expense (သက်ဆိုင်ရာခေါင်းစဉ်) / Cr: Cash or Bank")
+
+        q1, q2, q3 = st.columns(3)
+        with q1:
+            q_date = st.date_input("Date *", value=datetime.today(), key="qjv_date", format="DD/MM/YYYY")
+        with q2:
+            auto_txn_no = generate_next_txn_no(q_date.strftime("%Y-%m-%d"))
+            q_vno = st.text_input("Txn No. (Auto)", value=auto_txn_no, disabled=True, key="qjv_vno")
+        with q3:
+            q_amt = st.number_input("Amount (MMK) *", min_value=0.0, value=0.0, step=1000.0, format="%.2f", key="qjv_amt")
+
+        fc_dr, fc_cr = st.columns(2)
+        with fc_dr:
+            q_dr_cat = st.selectbox("Dr Category (Expenses / Asset / Receivable)", dr_cat_opts, index=0, key="qjv_dr_cat")
+        with fc_cr:
+            q_cr_cat = st.selectbox("Cr Category (Cash & Bank / Liability / Income)", cr_cat_opts, index=0, key="qjv_cr_cat")
+
+        dr_filtered = _filter_coa_short(df_coa_chk, q_dr_cat, is_cr=False)
+        cr_filtered = _filter_coa_short(df_coa_chk, q_cr_cat, is_cr=True)
+
+        q4, q5 = st.columns(2)
+        with q4:
+            q_dr_acc = st.selectbox(f"Dr Account ({len(dr_filtered)} items) *", dr_filtered, key="qjv_dr")
+        with q5:
+            q_cr_acc = st.selectbox(f"Cr Account ({len(cr_filtered)} items) *", cr_filtered, key="qjv_cr")
+
+        q_narr = st.text_input("Particular / Narration *", placeholder="ဥပမာ - စာအုပ် ၁ အုပ် ဝယ်ယူခြင်း", key="qjv_narr")
+        if st.button("💾 Save Single-Line Entry (Pending)", type="primary", key="qjv_save_btn"):
+            if q_amt <= 0 or not q_narr.strip():
+                st.warning("Amount နဲ့ Narration ကို မဖြစ်မနေ ဖြည့်ပါ။")
+            else:
+                batch_id = f"QJV-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                dr_code, dr_name = q_dr_acc.split(" - ", 1)
+                cr_code, cr_name = q_cr_acc.split(" - ", 1)
+                now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                cur = conn.cursor()
+                cur.executemany(
+                    """
+                    INSERT INTO jv_upload_entries (
+                        batch_id, voucher_no, jv_date, account_code, account_name,
+                        dr_amount, cr_amount, narration, status, uploaded_by, uploaded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)
+                    """,
+                    [
+                        (batch_id, q_vno.strip(), q_date.strftime("%Y-%m-%d"), dr_code.strip(), dr_name.strip(), float(q_amt), 0.0, q_narr.strip(), CURRENT_USER, now_s),
+                        (batch_id, q_vno.strip(), q_date.strftime("%Y-%m-%d"), cr_code.strip(), cr_name.strip(), 0.0, float(q_amt), q_narr.strip(), CURRENT_USER, now_s),
+                    ],
+                )
+                conn.commit()
+                conn.close()
+                log_audit(CURRENT_USER, CURRENT_ROLE, "CREATE_QUICK_JV", "JV", batch_id, f"{q_vno.strip()} Dr {dr_code} / Cr {cr_code} = {q_amt:,.2f}")
+                st.success(f"Single-Line Entry (`{batch_id}`) ကို Pending အဖြစ် သိမ်းပြီးပါပြီ။")
+                st.rerun()
+
+    # ---- TAB 3: CSV / Excel Upload (Code or Name + Auto Voucher Zero-Balance + Row Error Report) ----
+    with tab_csv:
+        tmpl_jv = pd.DataFrame([
+            {"jv_date": "05-04-26", "account_code": "70001001", "account_name": "Bank Interest Income", "dr_amount": 0.00, "cr_amount": 10762500.00, "narration": "Interest Capitalized"},
+            {"jv_date": "05-04-26", "account_code": "1440155", "account_name": "AYA YGN TMF (SS) - 40037292728", "dr_amount": 10762500.00, "cr_amount": 0.00, "narration": "Interest Capitalized"},
+        ])
+        st.download_button("📄 Download JV Upload Template CSV", tmpl_jv.to_csv(index=False).encode("utf-8-sig"), "jv_upload_template.csv", "text/csv")
+
+        csv_pair_mode = st.radio(
+            "ဘောက်ချာခွဲနည်း (Voucher Grouping Mode)",
+            [
+                "Auto Voucher by Zero-Balance (Vr No မလို — Dr=Cr ညီတိုင်း ဘောက်ချာခွဲမည်)",
+                "Date + Narration Grouping (ရက်စွဲနှင့် အကြောင်းအရာတူရာ တွဲမည်)",
+                "Auto Pair (2 rows = 1 Txn — 1-to-1 သီးသန့်)",
+                "Group by voucher_no / txn_group (CSV ထဲမှာ ပါလျှင်)",
+            ],
+            horizontal=False,
+            key="jv_csv_pair_mode",
+        )
+
+        up_jv = st.file_uploader("Upload JV CSV or Excel (.xlsx)", type=["csv", "xlsx"], key="jv_upload_file")
+        if up_jv is not None:
+            df_jv = pd.read_csv(up_jv) if up_jv.name.lower().endswith(".csv") else pd.read_excel(up_jv)
+            df_jv.columns = [str(c).strip().lower() for c in df_jv.columns]
+            st.dataframe(df_jv, use_container_width=True, hide_index=True)
+
+            has_acct_col = any(c in df_jv.columns for c in ("account_code", "account_name", "a/c name", "ac_name", "account", "ac_detail"))
+            req_base = {"jv_date", "dr_amount", "cr_amount"}
+            if not req_base.issubset(set(df_jv.columns)) or not has_acct_col:
+                st.error("လိုအပ်သော columns: `jv_date`, `dr_amount`, `cr_amount` နှင့် `account_code` (သို့) `account_name` (`a/c name`) တစ်ခုခု ပါရပါမည်။")
+            else:
+                error_rows = []
+                resolved_codes = []
+                resolved_names = []
+                parsed_dates = []
+                dr_vals = []
+                cr_vals = []
+
+                df_jv_clean = df_jv.copy().reset_index(drop=True)
+                for i, r in df_jv_clean.iterrows():
+                    excel_row = i + 2  # Header = row 1
+                    # Date check
+                    dt_parsed = parse_date_safe(r.get("jv_date"))
+                    if dt_parsed is None:
+                        error_rows.append({"Row": excel_row, "Type": "Date Error", "Detail": f"Date ဖတ်မရပါ: '{r.get('jv_date')}'"})
+                        parsed_dates.append("")
+                    else:
+                        parsed_dates.append(dt_parsed.strftime("%Y-%m-%d"))
+
+                    # Account Code / Name resolve
+                    code_v, name_v, err_a = _resolve_jv_account(r)
+                    if err_a:
+                        error_rows.append({"Row": excel_row, "Type": "Account Error", "Detail": err_a})
+                    resolved_codes.append(code_v)
+                    resolved_names.append(name_v)
+
+                    # Amounts check
+                    dv_raw = pd.to_numeric(r.get("dr_amount"), errors="coerce")
+                    cv_raw = pd.to_numeric(r.get("cr_amount"), errors="coerce")
+                    dv = 0.0 if pd.isna(dv_raw) else float(dv_raw)
+                    cv = 0.0 if pd.isna(cv_raw) else float(cv_raw)
+                    if dv < 0 or cv < 0:
+                        error_rows.append({"Row": excel_row, "Type": "Amount Error", "Detail": f"အနုတ်ဂဏန်း မရပါ (Dr={dv}, Cr={cv})"})
+                    if dv == 0 and cv == 0:
+                        error_rows.append({"Row": excel_row, "Type": "Amount Error", "Detail": "Dr နှင့် Cr နှစ်ခုလုံး 0 ဖြစ်နေပါသည်"})
+                    dr_vals.append(dv)
+                    cr_vals.append(cv)
+
+                df_jv_clean["_code"] = resolved_codes
+                df_jv_clean["_name"] = resolved_names
+                df_jv_clean["_date_iso"] = parsed_dates
+                df_jv_clean["_dr"] = dr_vals
+                df_jv_clean["_cr"] = cr_vals
+
+                # Grouping logic
+                if csv_pair_mode.startswith("Auto Voucher by Zero-Balance"):
+                    grp_keys = []
+                    grp_no = 1
+                    running = 0.0
+                    for i in range(len(df_jv_clean)):
+                        grp_keys.append(f"AUTO_ZB_{grp_no}")
+                        running = round(running + df_jv_clean.loc[i, "_dr"] - df_jv_clean.loc[i, "_cr"], 2)
+                        if abs(running) < 0.01:
+                            grp_no += 1
+                            running = 0.0
+                    df_jv_clean["_grp_key"] = grp_keys
+                    if abs(running) >= 0.01:
+                        error_rows.append({
+                            "Row": len(df_jv_clean) + 1,
+                            "Type": "Balance Error",
+                            "Detail": f"နောက်ဆုံးအုပ်စု `AUTO_ZB_{grp_no}` တွင် Dr - Cr = {running:,.2f} မညီမျှပါ",
+                        })
+                elif csv_pair_mode.startswith("Date + Narration"):
+                    narr_s = df_jv_clean["narration"].fillna("").astype(str).str.strip() if "narration" in df_jv_clean.columns else pd.Series([""] * len(df_jv_clean))
+                    df_jv_clean["_grp_key"] = df_jv_clean["_date_iso"] + " | " + narr_s
+                elif csv_pair_mode.startswith("Auto Pair"):
+                    if len(df_jv_clean) % 2 != 0:
+                        error_rows.append({"Row": "-", "Type": "Grouping Error", "Detail": "Auto Pair (2 rows) အတွက် row အရေအတွက် စုံဂဏန်း ဖြစ်ရပါမည်"})
+                    df_jv_clean["_grp_key"] = [f"AUTO_PAIR_{(i // 2) + 1}" for i in range(len(df_jv_clean))]
+                else:
+                    grp_col = "voucher_no" if "voucher_no" in df_jv_clean.columns else ("txn_group" if "txn_group" in df_jv_clean.columns else None)
+                    if grp_col:
+                        df_jv_clean["_grp_key"] = df_jv_clean[grp_col].fillna("").astype(str).str.strip()
+                    else:
+                        df_jv_clean["_grp_key"] = "SINGLE_BATCH"
+
+                # Group balance check
+                for g_key, v_grp in df_jv_clean.groupby("_grp_key", sort=False):
+                    d_sum = round(float(v_grp["_dr"].sum()), 2)
+                    c_sum = round(float(v_grp["_cr"].sum()), 2)
+                    if abs(d_sum - c_sum) > 0.01:
+                        rows_list = ", ".join(str(idx + 2) for idx in v_grp.index.tolist())
+                        error_rows.append({
+                            "Row": rows_list,
+                            "Type": "Balance Error",
+                            "Detail": f"Voucher Group `{g_key}` မညီမျှပါ — Dr: {d_sum:,.2f} vs Cr: {c_sum:,.2f} (Diff: {d_sum - c_sum:,.2f})",
+                        })
+
+                if error_rows:
+                    st.error(f"❌ စုစုပေါင်း Error **{len(error_rows)}** ခု တွေ့ရှိပါသည် — အောက်ပါ Error များကို ပြင်ပြီးမှ ပြန်တင်ပါ:")
+                    st.dataframe(pd.DataFrame(error_rows), use_container_width=True, hide_index=True)
+                else:
+                    st.success(f"✅ Validation အောင်မြင်ပါသည် ({len(df_jv_clean)} rows | {df_jv_clean['_grp_key'].nunique()} voucher(s) | Dr = Cr ညီမျှပါသည်)။")
+                    if st.button("📤 Submit JV Batch for Checker Approval", type="primary", key="jv_submit_btn"):
+                        batch_id = f"JVB-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                        cur = conn.cursor()
+                        txn_group_map = {}
+                        seq_offsets = {}
+                        for _, r in df_jv_clean.iterrows():
+                            dt_str = str(r["_date_iso"])
+                            g_key = str(r["_grp_key"]).strip()
+                            if g_key not in txn_group_map:
+                                dt_key = dt_str.replace("-", "")[:8]
+                                cur_off = seq_offsets.get(dt_key, 0)
+                                txn_group_map[g_key] = generate_next_txn_no(dt_str, offset=cur_off)
+                                seq_offsets[dt_key] = cur_off + 1
+                            v_no = txn_group_map[g_key]
+                            narr = str(r.get("narration") or "").strip() if "narration" in r.index and pd.notna(r.get("narration")) else ""
+                            cur.execute(
+                                """
+                                INSERT INTO jv_upload_entries (
+                                    batch_id, voucher_no, jv_date, account_code, account_name,
+                                    dr_amount, cr_amount, narration, status, uploaded_by, uploaded_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)
+                                """,
+                                (batch_id, v_no, dt_str, r["_code"], r["_name"], float(r["_dr"]), float(r["_cr"]), narr, CURRENT_USER, now_s),
+                            )
+                        conn.commit()
+                        conn.close()
+                        log_audit(CURRENT_USER, CURRENT_ROLE, "UPLOAD_JV_BATCH", "JV", batch_id, f"Uploaded {len(df_jv_clean)} lines in {len(txn_group_map)} vouchers")
+                        st.success(f"JV Batch `{batch_id}` ကို Checker Queue သို့ တင်ပြီးပါပြီ။")
+                        st.rerun()
+
+    # ---- TAB 4: Edit / Delete Existing Entries ----
+    with tab_manage_jv:
+        df_jv_all = load_jv_uploads_df()
+        if df_jv_all.empty:
+            st.info("သွင်းပြီးသား JV Entry မရှိသေးပါ။")
+        else:
+            pending_jvs = df_jv_all[df_jv_all["status"] == "Pending"]
+            if not pending_jvs.empty:
+                st.markdown("##### 🗑️ Delete Pending Batch (Approve မလုပ်ရသေးသော)")
+                b_opts = pending_jvs["batch_id"].unique().tolist()
+                sel_b = st.selectbox("ဖျက်လိုသည့် Pending Batch ရွေးပါ", b_opts, key="jv_del_batch_sel")
+                if st.button(f"🗑️ Delete Pending Batch `{sel_b}`", key="jv_del_batch_btn"):
+                    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                    conn.execute("DELETE FROM jv_upload_entries WHERE batch_id=? AND status='Pending'", (sel_b,))
+                    conn.commit()
+                    conn.close()
+                    log_audit(CURRENT_USER, CURRENT_ROLE, "DELETE_PENDING_JV", "JV", sel_b, "Deleted pending JV batch")
+                    st.success(f"Batch `{sel_b}` ကို ဖျက်ပြီးပါပြီ။")
+                    st.rerun()
+                st.divider()
+
+            approved_jvs = df_jv_all[df_jv_all["status"] == "Approved"]
+            if IS_CHECKER and not approved_jvs.empty:
+                with st.expander("🗑️ Delete Approved JV Batch (Admin/Checker Only — GL မှပါ တွဲဖျက်မည်)", expanded=False):
+                    st.warning("Approved ဖြစ်ပြီးသား JV Batch ကို ဖျက်လျှင် `jv_upload_entries` နှင့် `gl_journal_entries` နှစ်ခုစလုံးမှ တစ်ပြိုင်နက် ဖျက်သွားပါမည်။")
+                    app_b_opts = approved_jvs["batch_id"].unique().tolist()
+                    sel_app_b = st.selectbox("ဖျက်လိုသည့် Approved Batch ရွေးပါ", app_b_opts, key="jv_del_app_batch_sel")
+                    del_app_confirm = st.checkbox(f"`{sel_app_b}` ကို JV နှင့် GL မှ အပြီးဖျက်ရန် အတည်ပြုပါ", key="jv_del_app_chk")
+                    del_app_rsn = st.text_input("ဖျက်ရသည့် အကြောင်းအရင်း (Delete Reason)", key="jv_del_app_rsn")
+                    if st.button(
+                        f"🗑️ Delete Approved Batch `{sel_app_b}`",
+                        key="jv_del_app_btn",
+                        disabled=not (del_app_confirm and del_app_rsn.strip()),
+                    ):
+                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                        cur = conn.cursor()
+                        cur.execute("DELETE FROM gl_journal_entries WHERE batch_id=?", (sel_app_b,))
+                        gl_deleted = cur.rowcount
+                        cur.execute("DELETE FROM jv_upload_entries WHERE batch_id=? AND status='Approved'", (sel_app_b,))
+                        jv_deleted = cur.rowcount
+                        conn.commit()
+                        conn.close()
+                        log_audit(
+                            CURRENT_USER,
+                            CURRENT_ROLE,
+                            "DELETE_APPROVED_JV",
+                            "JV",
+                            sel_app_b,
+                            f"Deleted JV={jv_deleted} rows, GL={gl_deleted} rows | Reason: {del_app_rsn.strip()}",
+                        )
+                        st.success(f"Approved Batch `{sel_app_b}` (JV: {jv_deleted} rows, GL: {gl_deleted} rows) ကို ဖျက်ပြီးပါပြီ။")
+                        st.rerun()
+                st.divider()
+
+            # Filter by batch / voucher / status for easy individual lookup
+            f_c1, f_c2, f_c3 = st.columns([1.2, 1.2, 1.6])
+            with f_c1:
+                st_opts = ["All", "Pending", "Approved", "Rejected"]
+                sel_jv_st = st.selectbox("Status Filter", st_opts, key="jv_mgr_st_f")
+            with f_c2:
+                b_filter_opts = ["All"] + sorted(df_jv_all["batch_id"].dropna().astype(str).unique().tolist())
+                sel_jv_bf = st.selectbox("Batch Filter", b_filter_opts, key="jv_mgr_b_f")
+            with f_c3:
+                jv_kw = st.text_input("ရှာရန် (Voucher No. / Account / Narration)", key="jv_mgr_kw")
+
+            view_jv = df_jv_all.copy()
+            if sel_jv_st != "All":
+                view_jv = view_jv[view_jv["status"] == sel_jv_st]
+            if sel_jv_bf != "All":
+                view_jv = view_jv[view_jv["batch_id"].astype(str) == sel_jv_bf]
+            if jv_kw.strip():
+                kw_l = jv_kw.strip().lower()
+                view_jv = view_jv[
+                    view_jv["voucher_no"].astype(str).str.lower().str.contains(kw_l, na=False)
+                    | view_jv["account_code"].astype(str).str.lower().str.contains(kw_l, na=False)
+                    | view_jv["account_name"].astype(str).str.lower().str.contains(kw_l, na=False)
+                    | view_jv["narration"].astype(str).str.lower().str.contains(kw_l, na=False)
+                ]
+
+            st.dataframe(
+                view_jv[["jv_id", "batch_id", "voucher_no", "jv_date", "account_code", "account_name", "dr_amount", "cr_amount", "narration", "status"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            st.divider()
+            st.markdown("#### 🧾 Delete by Voucher No. (တစ်ဘောက်ချာချင်းစီ ဖျက်ရန်)")
+
+            # 1) Pending Voucher No.
+            if not pending_jvs.empty:
+                pend_v_map = {}
+                for _, vr in pending_jvs.sort_values(by=["jv_id"], ascending=[False]).iterrows():
+                    v_key = f"{vr['batch_id']} || {vr['voucher_no']}"
+                    lbl = f"{vr['voucher_no']} | {vr['jv_date']} | {vr['account_code']} {vr['account_name']} | Dr:{float(vr['dr_amount'] or 0):,.2f} Cr:{float(vr['cr_amount'] or 0):,.2f} ({vr['batch_id']})"
+                    pend_v_map.setdefault(vr["voucher_no"], {"batch_id": vr["batch_id"], "voucher_no": vr["voucher_no"], "labels": []})["labels"].append(lbl)
+                p_v_choices = [
+                    f"{vno} — {info['labels'][0]} [{len(info['labels'])} lines]"
+                    for vno, info in pend_v_map.items()
+                ]
+                sel_pv_lbl = st.selectbox("Pending Voucher ရွေးပါ", p_v_choices, key="jv_del_pv_sel")
+                sel_pv_no = sel_pv_lbl.split(" — ", 1)[0].strip()
+                sel_pv_batch = pend_v_map[sel_pv_no]["batch_id"]
+                if st.button(f"🗑️ Delete Pending Voucher `{sel_pv_no}`", key="jv_del_pv_btn"):
+                    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                    cur = conn.cursor()
+                    cur.execute(
+                        "DELETE FROM jv_upload_entries WHERE batch_id=? AND voucher_no=? AND status='Pending'",
+                        (sel_pv_batch, sel_pv_no),
+                    )
+                    d_cnt = cur.rowcount
+                    conn.commit()
+                    conn.close()
+                    log_audit(CURRENT_USER, CURRENT_ROLE, "DELETE_PENDING_VOUCHER", "JV", sel_pv_no, f"Batch={sel_pv_batch}, rows={d_cnt}")
+                    st.success(f"Pending Voucher `{sel_pv_no}` ({d_cnt} lines) ကို ဖျက်ပြီးပါပြီ။")
+                    st.rerun()
+
+            # 2) Approved Voucher No. (Admin/Checker Only — GL မှပါ တွဲဖျက်မည်)
+            if IS_CHECKER and not approved_jvs.empty:
+                with st.expander("🗑️ Delete Approved Voucher No. (Admin/Checker Only — GL မှပါ တွဲဖျက်မည်)", expanded=False):
+                    st.warning("ရွေးချယ်ထားသော `voucher_no` နှင့် သက်ဆိုင်သည့် `jv_upload_entries` နှင့် `gl_journal_entries` မှတ်တမ်းများကိုသာ ဖျက်ပါမည် (ကျန်ဘောက်ချာများ မပျက်ပါ)။")
+                    app_v_map = {}
+                    for _, vr in approved_jvs.sort_values(by=["jv_id"], ascending=[False]).iterrows():
+                        vno_s = str(vr["voucher_no"]).strip()
+                        lbl = f"{vr['jv_date']} | {vr['account_code']} {vr['account_name']} | Dr:{float(vr['dr_amount'] or 0):,.2f} Cr:{float(vr['cr_amount'] or 0):,.2f} ({vr['batch_id']})"
+                        app_v_map.setdefault(vno_s, {"batch_id": vr["batch_id"], "labels": []})["labels"].append(lbl)
+                    av_choices = [
+                        f"{vno} — {info['labels'][0]} [{len(info['labels'])} lines]"
+                        for vno, info in app_v_map.items()
+                    ]
+                    sel_av_lbl = st.selectbox("Approved Voucher ရွေးပါ", av_choices, key="jv_del_av_sel")
+                    sel_av_no = sel_av_lbl.split(" — ", 1)[0].strip()
+                    sel_av_batch = app_v_map[sel_av_no]["batch_id"]
+                    av_confirm = st.checkbox(f"Voucher `{sel_av_no}` ကို JV နှင့် GL မှ ဖျက်ရန် အတည်ပြုပါ", key="jv_del_av_chk")
+                    av_reason = st.text_input("ဖျက်ရသည့် အကြောင်းအရင်း (Delete Reason) *", key="jv_del_av_rsn")
+                    if st.button(
+                        f"🗑️ Delete Approved Voucher `{sel_av_no}`",
+                        key="jv_del_av_btn",
+                        disabled=not (av_confirm and av_reason.strip()),
+                    ):
+                        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                        cur = conn.cursor()
+                        cur.execute("DELETE FROM gl_journal_entries WHERE batch_id=? AND voucher_no=?", (sel_av_batch, sel_av_no))
+                        gl_v_del = cur.rowcount
+                        cur.execute("DELETE FROM jv_upload_entries WHERE batch_id=? AND voucher_no=? AND status='Approved'", (sel_av_batch, sel_av_no))
+                        jv_v_del = cur.rowcount
+                        conn.commit()
+                        conn.close()
+                        log_audit(
+                            CURRENT_USER,
+                            CURRENT_ROLE,
+                            "DELETE_APPROVED_VOUCHER",
+                            "JV",
+                            sel_av_no,
+                            f"Batch={sel_av_batch}, JV={jv_v_del}, GL={gl_v_del} | Reason: {av_reason.strip()}",
+                        )
+                        st.success(f"Approved Voucher `{sel_av_no}` (JV: {jv_v_del}, GL: {gl_v_del}) ကို ဖျက်ပြီးပါပြီ။")
+                        st.rerun()
+
+            # 3) Single Line Delete (Pending jv_id only — safe against TB imbalance)
+            if not pending_jvs.empty:
+                st.divider()
+                st.markdown("#### ✂️ Delete Single Line (Pending `jv_id` သီးသန့်)")
+                st.caption("Trial Balance မညီမျှမှု မဖြစ်စေရန် `Pending` အဆင့်ရှိ line များကိုသာ `jv_id` အလိုက် တစ်ကြောင်းချင်း ဖျက်ခွင့်ပေးထားပါသည်။")
+                line_map = {
+                    f"ID #{int(lr['jv_id'])} | {lr['voucher_no']} | {lr['jv_date']} | {lr['account_code']} {lr['account_name']} | Dr:{float(lr['dr_amount'] or 0):,.2f} Cr:{float(lr['cr_amount'] or 0):,.2f}": int(lr["jv_id"])
+                    for _, lr in pending_jvs.sort_values(by=["jv_id"], ascending=[False]).iterrows()
+                }
+                sel_line_lbl = st.selectbox("ဖျက်လိုသည့် Pending Line ရွေးပါ", list(line_map.keys()), key="jv_del_line_sel")
+                sel_jv_id = line_map[sel_line_lbl]
+                if st.button(f"🗑️ Delete Pending Line `#{sel_jv_id}`", key="jv_del_line_btn"):
+                    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                    conn.execute("DELETE FROM jv_upload_entries WHERE jv_id=? AND status='Pending'", (sel_jv_id,))
+                    conn.commit()
+                    conn.close()
+                    log_audit(CURRENT_USER, CURRENT_ROLE, "DELETE_PENDING_JV_LINE", "JV", str(sel_jv_id), "Deleted single pending JV line")
+                    st.success(f"Pending Line `#{sel_jv_id}` ကို ဖျက်ပြီးပါပြီ။")
+                    st.rerun()
+
+
+elif menu == "📘 Subsidiary Ledger":
+    st.title("📘 Subsidiary Ledger (Sub-Ledger)")
+    df_coa = load_coa_df(active_only=True)
+    if df_coa.empty:
+        st.info("COA စာရင်း မရှိသေးပါ။")
+    else:
+        acc_opts = {
+            f"{r['code']} - {r['ac_detail']} ({r['ac_group']})": r
+            for _, r in df_coa.sort_values(by=["code"]).iterrows()
+        }
+        sel_acc = acc_opts[st.selectbox("Account ရွေးချယ်ပါ *", list(acc_opts.keys()), key="sub_acc_sel")]
+        c1, c2 = st.columns(2)
+        with c1:
+            sub_from = st.date_input("From Date", value=None, key="sub_from", format="DD/MM/YYYY")
+        with c2:
+            sub_to = st.date_input("To Date", value=None, key="sub_to", format="DD/MM/YYYY")
+
+        df_sub = build_subsidiary_ledger_df(
+            account_detail=str(sel_acc["ac_detail"]),
+            from_dt=sub_from,
+            to_dt=sub_to,
+            opening_bal=float(sel_acc.get("opening_balance") or 0.0),
+            account_code=str(sel_acc["code"]),
+            normal_side=str(sel_acc["normal_side"]),
+        )
+        st.dataframe(df_sub, use_container_width=True, hide_index=True)
+        st.download_button(
+            "📥 Download Subsidiary Ledger CSV",
+            df_sub.to_csv(index=False).encode("utf-8-sig"),
+            f"sub_ledger_{sel_acc['code']}.csv",
+            "text/csv",
+        )
+
+
+elif menu == "📗 General Ledger (Detail)":
+    st.title("📗 General Ledger (Detail)")
+    c1, c2, c3 = st.columns([1, 1, 1])
+    with c1:
+        gl_from = st.date_input("From Date", value=datetime.today().replace(day=1), key="gld_from", format="DD/MM/YYYY")
+    with c2:
+        gl_to = st.date_input("To Date", value=datetime.today(), key="gld_to", format="DD/MM/YYYY")
+    with c3:
+        gl_show_zero = st.checkbox("Balance 0 ဖြစ်သော COA များပါ ပြမည်", value=True, key="gld_zero")
+
+    df_all = get_dynamic_coa_summary(from_dt=gl_from, to_dt=gl_to, statement=None, include_zero=gl_show_zero)
+    if df_all.empty:
+        st.info("စာရင်း မရှိသေးပါ။")
+    else:
+        def _fmt_gl(v):
+            val = float(v or 0.0)
+            return "-" if abs(val) < 0.005 else f"{val:,.2f}"
+
+        assets_order = [
+            "Cash In Hand", "Cash at Bank", "Loan Receivable", "Interest Receivable",
+            "Other Assets", "Prepaid Expenses", "Advance Tax", "Advance for Other",
+            "Fixed Assets", "Acc Depreciation", "Expenses",
+        ]
+        liab_order = [
+            "Capital", "Provision Expenses", "Provision Tax", "Other Payable",
+            "Sundry Deposit A/C", "Accrued Operating Expenses", "Income",
+        ]
+
+        bs_df = df_all[df_all["statement"] == "BS"].copy()
+        pl_df = df_all[df_all["statement"] == "PL"].copy()
+
+        assets_df = bs_df[bs_df["normal_side"] == "Dr"].copy()
+        if not pl_df.empty:
+            exp_pl = pl_df[pl_df["normal_side"] == "Dr"].copy()
+            if not exp_pl.empty:
+                assets_df = pd.concat([assets_df, pd.DataFrame([{
+                    "code": "EXP_SUM", "ac_group": "Expenses", "ac_detail": "Expenses",
+                    "opening_bal": float(exp_pl["opening_bal"].sum()),
+                    "period_dr": float(exp_pl["period_dr"].sum()),
+                    "period_cr": float(exp_pl["period_cr"].sum()),
+                    "closing_bal": float(exp_pl["closing_bal"].sum()),
+                }])], ignore_index=True)
+
+        liab_df = bs_df[bs_df["normal_side"] == "Cr"].copy()
+        if not pl_df.empty:
+            inc_pl = pl_df[pl_df["normal_side"] == "Cr"].copy()
+            if not inc_pl.empty:
+                liab_df = pd.concat([liab_df, pd.DataFrame([{
+                    "code": "INC_SUM", "ac_group": "Income", "ac_detail": "Income",
+                    "opening_bal": float(inc_pl["opening_bal"].sum()),
+                    "period_dr": float(inc_pl["period_dr"].sum()),
+                    "period_cr": float(inc_pl["period_cr"].sum()),
+                    "closing_bal": float(inc_pl["closing_bal"].sum()),
+                }])], ignore_index=True)
+
+        assets_df = _sort_coa_by_order(assets_df, assets_order)
+        liab_df = _sort_coa_by_order(liab_df, liab_order)
+
+        def _sec_rows(sec_df, sec_title, start_no=1):
+            out = [
+                f"<tr class='sec-hdr'><td colspan='5'>{sec_title}</td><td class='unit'>(Kyats)</td></tr>",
+                "<tr><th>No</th><th>A/C Name</th><th>Opening Balance</th><th>Debit</th><th>Credit</th><th>Closing Balance</th></tr>",
+            ]
+            grp_no = start_no - 1
+            t_ob = t_dr = t_cr = t_cl = 0.0
+            for grp_name, gdf in sec_df.groupby("ac_group", sort=False):
+                grp_no += 1
+                g_ob = float(gdf["opening_bal"].sum())
+                g_dr = float(gdf["period_dr"].sum())
+                g_cr = float(gdf["period_cr"].sum())
+                g_cl = float(gdf["closing_bal"].sum())
+                t_ob += g_ob; t_dr += g_dr; t_cr += g_cr; t_cl += g_cl
+                out.append(f"<tr class='grp-row'><td class='ctr'>{grp_no}</td><td class='txt'>{grp_name}</td><td class='num'>-</td><td class='num'>-</td><td class='num'>-</td><td class='num'>-</td></tr>")
+                for _, r in gdf.iterrows():
+                    out.append(f"<tr><td></td><td class='txt indent'>{r['ac_detail']}</td><td class='num'>{_fmt_gl(r['opening_bal'])}</td><td class='num'>{_fmt_gl(r['period_dr'])}</td><td class='num'>{_fmt_gl(r['period_cr'])}</td><td class='num'>{_fmt_gl(r['closing_bal'])}</td></tr>")
+            out.append(f"<tr class='tot-row'><td colspan='2' class='ctr'>TOTAL</td><td class='num'>{_fmt_gl(t_ob)}</td><td class='num'>{_fmt_gl(t_dr)}</td><td class='num'>{_fmt_gl(t_cr)}</td><td class='num'>{_fmt_gl(t_cl)}</td></tr>")
+            return "".join(out), t_ob, t_dr, t_cr, t_cl, grp_no + 1
+
+        h_assets, _, a_dr, a_cr, _, _ = _sec_rows(assets_df, "ASSETS", 1)
+        hl, _, l_dr, l_cr, _, _ = _sec_rows(liab_df, "LIABILITIES", 1)
+
+        tot_dr = a_dr + l_dr
+        tot_cr = a_cr + l_cr
+        from_s = gl_from.strftime("%d-%b-%Y") if gl_from else "-"
+        to_s = gl_to.strftime("%d-%b-%Y") if gl_to else "-"
+
+        body_html = f"""
+        <div class='title-box'><h3>TREASURE MILLIONS FINANCE COMPANY LIMITED</h3><p>General Ledger (Detail)</p></div>
+        <table class='date-box'><tr><td class='dlbl'>From Date:</td><td class='dval'>{from_s}</td></tr><tr><td class='dlbl'>To Date:</td><td class='dval'>{to_s}</td></tr></table>
+        <table class='gl'><tbody>{h_assets}</tbody></table>
+        <table class='gl'><tbody>{hl}</tbody></table>
+        <table class='check-box'>
+            <tr><td class='clbl'>Assets (Dr) + Liabilities (Dr)</td><td class='cval'>{_fmt_gl(tot_dr)}</td></tr>
+            <tr><td class='clbl'>Assets (Cr) + Liabilities (Cr)</td><td class='cval'>{_fmt_gl(tot_cr)}</td></tr>
+            <tr><td class='clbl'>Different</td><td class='cval'>{_fmt_gl(tot_dr - tot_cr)}</td></tr>
+        </table>
+        """
+        full_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body {{ font-family:'Pyidaungsu','Segoe UI',Calibri,Arial,sans-serif; color:#0f172a; font-size:11px; margin:0; padding:8px; }}
+        .title-box {{ text-align:center; margin-bottom:4px; }}
+        .title-box h3 {{ margin:0; font-size:15px; font-weight:800; }}
+        .title-box p {{ margin:2px 0; font-size:12.5px; font-weight:700; }}
+        table.date-box {{ width:240px; margin:0 0 8px auto; border-collapse:collapse; }}
+        table.date-box td {{ border:1px solid #94a3b8; padding:3px 8px; font-size:11px; }}
+        table.date-box td.dlbl {{ background:#b4c6e7; font-weight:700; }}
+        table.date-box td.dval {{ text-align:center; }}
+        table.gl {{ width:100%; border-collapse:collapse; margin-bottom:12px; }}
+        table.gl th, table.gl td {{ border:1px solid #94a3b8; padding:3px 6px; }}
+        table.gl th {{ background:#b4c6e7; font-weight:700; text-align:center; }}
+        tr.sec-hdr td {{ background:#e2e8f0; font-weight:800; }}
+        tr.sec-hdr td.unit {{ text-align:right; font-size:10.5px; }}
+        tr.grp-row td {{ font-weight:700; background:#f8fafc; }}
+        tr.tot-row td {{ background:#b4c6e7; font-weight:800; border-top:2px solid #0f172a; }}
+        td.indent {{ padding-left:18px; }}
+        td.ctr {{ text-align:center; }}
+        td.num {{ text-align:right; white-space:nowrap; }}
+        table.check-box {{ width:360px; margin:10px auto 0 auto; border-collapse:collapse; }}
+        table.check-box td {{ border:1px solid #94a3b8; padding:5px 10px; font-weight:700; }}
+        table.check-box td.clbl {{ background:#f1f5f9; }}
+        table.check-box td.cval {{ text-align:right; background:#dbeafe; }}
+        </style></head><body>{body_html}</body></html>"""
+        components.html(full_html, height=960, scrolling=True)
+        _render_fs_print_button("General Ledger (Detail)", f"General Ledger (Detail) — {from_s} to {to_s}", body_html, btn_label="🖨️ Print General Ledger (A4)")
+
+
+elif menu == "⚖️ Trial Balance":
+    st.title("⚖️ Trial Balance")
+    c1, c2, c3 = st.columns([1, 1, 1])
+    with c1:
+        tb_from = st.date_input("From Date", value=datetime.today().replace(day=1), key="tb_from", format="DD/MM/YYYY")
+    with c2:
+        tb_to = st.date_input("To Date", value=datetime.today(), key="tb_to", format="DD/MM/YYYY")
+    with c3:
+        tb_zero = st.checkbox("Balance 0 ဖြစ်သော COA များပါ ပြမည်", value=True, key="tb_zero")
+
+    df_tb = get_dynamic_coa_summary(from_dt=tb_from, to_dt=tb_to, statement=None, include_zero=tb_zero)
+    if df_tb.empty:
+        st.info("Trial Balance ဒေတာ မရှိသေးပါ။")
+    else:
+        order_tb = [
+            "Cash In Hand", "Cash at Bank", "Loan Receivable", "Interest Receivable",
+            "Other Assets", "Prepaid Expenses", "Advance Tax", "Advance for Other",
+            "Fixed Assets", "Acc Depreciation", "Expenses",
+            "Capital", "Provision Expenses", "Provision Tax", "Other Payable",
+            "Sundry Deposit A/C", "Accrued Operating Expenses", "Income",
+        ]
+        df_tb = _sort_coa_by_order(df_tb, order_tb)
+        rows_html = []
+        t_dr = t_cr = 0.0
+        for _, r in df_tb.iterrows():
+            ns = str(r["normal_side"])
+            cl = float(r["closing_bal"] or 0.0)
+            dr_v = cl if (ns == "Dr" and cl >= 0) or (ns == "Cr" and cl < 0) else 0.0
+            cr_v = cl if (ns == "Cr" and cl >= 0) or (ns == "Dr" and cl < 0) else 0.0
+            dr_v = abs(dr_v); cr_v = abs(cr_v)
+            t_dr += dr_v; t_cr += cr_v
+            d_s = "-" if abs(dr_v) < 0.005 else f"{dr_v:,.2f}"
+            c_s = "-" if abs(cr_v) < 0.005 else f"{cr_v:,.2f}"
+            rows_html.append(f"<tr><td class='num'>{d_s}</td><td class='txt'>{r['ac_detail']}</td><td class='num'>{c_s}</td></tr>")
+
+        from_s = tb_from.strftime("%d-%b-%Y") if tb_from else "-"
+        to_s = tb_to.strftime("%d-%b-%Y") if tb_to else "-"
+        body_html = f"""
+        <div class='title-box'><h3>TREASURE MILLIONS FINANCE COMPANY LIMITED</h3><p>Trial Balance</p><div class='sub'>({from_s} to {to_s})</div></div>
+        <table class='tb'><thead><tr><th style='width:22%;'>Assets</th><th style='width:56%;'>A/C Name</th><th style='width:22%;'>Liabilities</th></tr></thead>
+        <tbody>{''.join(rows_html)}<tr class='tot-row'><td class='num'>{t_dr:,.2f}</td><td class='ctr'>TOTAL</td><td class='num'>{t_cr:,.2f}</td></tr></tbody></table>
+        """
+        full_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body {{ font-family:'Pyidaungsu','Segoe UI',Calibri,Arial,sans-serif; color:#0f172a; font-size:11px; margin:0; padding:8px; }}
+        .title-box {{ text-align:center; margin-bottom:8px; }}
+        .title-box h3 {{ margin:0; font-size:15px; font-weight:800; }}
+        .title-box p {{ margin:2px 0; font-size:12.5px; font-weight:700; }}
+        .sub {{ font-size:11px; color:#334155; }}
+        table.tb {{ width:100%; border-collapse:collapse; }}
+        table.tb th, table.tb td {{ border:1px solid #94a3b8; padding:4px 7px; }}
+        table.tb th {{ background:#b4c6e7; font-weight:700; text-align:center; }}
+        tr.tot-row td {{ background:#b4c6e7; font-weight:800; border-top:2px solid #0f172a; }}
+        td.ctr {{ text-align:center; }}
+        td.num {{ text-align:right; white-space:nowrap; }}
+        </style></head><body>{body_html}</body></html>"""
+        components.html(full_html, height=900, scrolling=True)
+        _render_fs_print_button("Trial Balance", f"Trial Balance ({from_s} to {to_s})", body_html, btn_label="🖨️ Print Trial Balance (A4)")
+
+
+elif menu == "📉 SOPL (P&L)":
+    st.title("📉 Income & Expenditure (Detail) / SOPL")
+    c1, c2, c3 = st.columns([1, 1, 1])
+    with c1:
+        sopl_from = st.date_input("From Date", value=datetime.today().replace(day=1), key="sopl_from", format="DD/MM/YYYY")
+    with c2:
+        sopl_to = st.date_input("To Date", value=datetime.today(), key="sopl_to", format="DD/MM/YYYY")
+    with c3:
+        sopl_zero = st.checkbox("Balance 0 ဖြစ်သော COA များပါ ပြမည်", value=True, key="sopl_zero")
+
+    pl_df = get_dynamic_coa_summary(from_dt=sopl_from, to_dt=sopl_to, statement="PL", include_zero=sopl_zero)
+    inc_order = ["Loan Interest Income", "Penalty Income", "Service Income", "Commission Income", "Stamp Fee", "Document Fees", "Other Income & Expenses"]
+    exp_order = ["General Admin Expenses", "Repair & Maintenance Expenses", "Rental Expenses", "Sales & Marketing Expenses", "Tax Expenses", "Depreciation"]
+
+    inc_df = _sort_coa_by_order(pl_df[pl_df["normal_side"] == "Cr"].copy() if not pl_df.empty else pd.DataFrame(), inc_order)
+    exp_df = _sort_coa_by_order(pl_df[pl_df["normal_side"] == "Dr"].copy() if not pl_df.empty else pd.DataFrame(), exp_order)
+
+    def _fmt_p(v):
+        val = float(v or 0.0)
+        return "-" if abs(val) < 0.005 else f"{val:,.2f}"
+
+    def _pl_section_html(sec_df, sec_title, period_lbl):
+        rows = [
+            f"<div class='title-box'><h3>TREASURE MILLIONS FINANCE COMPANY LIMITED</h3><p>Income and Expenditure (Detail)</p></div>",
+            f"<div class='period-lbl'>{period_lbl}</div>",
+            f"<table class='sopl'><tbody><tr class='sec-hdr'><td colspan='6'>{sec_title}</td></tr>",
+            "<tr><th>No</th><th>A/C Name</th><th>Opening Balance</th><th>Debit</th><th>Credit</th><th>Closing Balance</th></tr>",
+        ]
+        g_no = 0
+        t_ob = t_dr = t_cr = t_cl = 0.0
+        if sec_df is not None and not sec_df.empty:
+            for grp_name, gdf in sec_df.groupby("ac_group", sort=False):
+                g_no += 1
+                ob = float(gdf["opening_bal"].sum()); dr = float(gdf["period_dr"].sum()); cr = float(gdf["period_cr"].sum()); cl = float(gdf["closing_bal"].sum())
+                t_ob += ob; t_dr += dr; t_cr += cr; t_cl += cl
+                rows.append(f"<tr class='grp-row'><td class='ctr'>{g_no}</td><td class='txt'>{grp_name}</td><td class='num'>-</td><td class='num'>-</td><td class='num'>-</td><td class='num'>-</td></tr>")
+                for _, r in gdf.iterrows():
+                    rows.append(f"<tr><td></td><td class='txt indent'>{r['ac_detail']}</td><td class='num'>{_fmt_p(r['opening_bal'])}</td><td class='num'>{_fmt_p(r['period_dr'])}</td><td class='num'>{_fmt_p(r['period_cr'])}</td><td class='num'>{_fmt_p(r['closing_bal'])}</td></tr>")
+        rows.append(f"<tr class='tot-row'><td colspan='2' class='ctr'>TOTAL</td><td class='num'>{_fmt_p(t_ob)}</td><td class='num'>{_fmt_p(t_dr)}</td><td class='num'>{_fmt_p(t_cr)}</td><td class='num'>{_fmt_p(t_cl)}</td></tr></tbody></table>")
+        return "".join(rows), t_cl
+
+    period_lbl = sopl_to.strftime("%b-%Y") if sopl_to else ""
+    inc_html, inc_tot = _pl_section_html(inc_df, "INCOME", period_lbl)
+    exp_html, exp_tot = _pl_section_html(exp_df, "EXPENDITURE", period_lbl)
+    net_profit = inc_tot - exp_tot
+
+    # Also build Statement of Profit or Loss (MMK) format
+    pnl_rows = []
+    pnl_inc = 0.0
+    if not inc_df.empty:
+        for grp_name, gdf in inc_df.groupby("ac_group", sort=False):
+            g_sum = float(gdf["closing_bal"].sum())
+            pnl_inc += g_sum
+            pnl_rows.append(f"<tr class='grp-red'><td class='txt'>{grp_name}</td><td class='num'></td><td class='num red'>{_fmt_p(g_sum)}</td></tr>")
+            for _, r in gdf.iterrows():
+                pnl_rows.append(f"<tr><td class='txt indent'>{r['ac_detail']}</td><td class='num'>{_fmt_p(r['closing_bal'])}</td><td class='num'></td></tr>")
+    pnl_rows.append(f"<tr class='tot-grn'><td class='txt'>Net Income</td><td class='num'></td><td class='num'>{_fmt_p(pnl_inc)}</td></tr>")
+
+    pnl_exp = 0.0
+    if not exp_df.empty:
+        for grp_name, gdf in exp_df.groupby("ac_group", sort=False):
+            g_sum = float(gdf["closing_bal"].sum())
+            pnl_exp += g_sum
+            pnl_rows.append(f"<tr class='grp-red'><td class='txt'>{grp_name}</td><td class='num'></td><td class='num red'>{_fmt_p(g_sum)}</td></tr>")
+            for _, r in gdf.iterrows():
+                pnl_rows.append(f"<tr><td class='txt indent'>{r['ac_detail']}</td><td class='num'>{_fmt_p(r['closing_bal'])}</td><td class='num'></td></tr>")
+    npbt = pnl_inc - pnl_exp
+    pnl_rows.append(f"<tr class='tot-grn'><td class='txt'>Total Expenses</td><td class='num'></td><td class='num'>{_fmt_p(pnl_exp)}</td></tr>")
+    pnl_rows.append(f"<tr class='tot-grn'><td class='txt'>Net Profit/(Loss) before tax (NPBT)</td><td class='num'></td><td class='num'>{_fmt_p(npbt)}</td></tr>")
+    pnl_rows.append(f"<tr class='tot-grn'><td class='txt'>Net Profit/(Loss) after tax (NPT)</td><td class='num'></td><td class='num'>{_fmt_p(npbt)}</td></tr>")
+
+    body_html = f"""
+    {inc_html}
+    {exp_html}
+    <table class='summary'>
+      <tr><td class='lbl'>Income</td><td class='val'>{_fmt_p(inc_tot)}</td></tr>
+      <tr><td class='lbl'>Expense</td><td class='val'>{_fmt_p(exp_tot)}</td></tr>
+      <tr><td class='lbl'>Net Profit</td><td class='val'>{_fmt_p(net_profit)}</td></tr>
+    </table>
+    """
+    full_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    body {{ font-family:'Pyidaungsu','Segoe UI',Calibri,Arial,sans-serif; color:#0f172a; font-size:11px; margin:0; padding:8px; }}
+    .title-box {{ text-align:center; margin-bottom:4px; }}
+    .title-box h3 {{ margin:0; font-size:15px; font-weight:800; }}
+    .title-box p {{ margin:2px 0; font-size:12.5px; font-weight:700; }}
+    .period-lbl {{ text-align:right; font-weight:700; font-size:11px; margin-bottom:3px; }}
+    table.sopl {{ width:100%; border-collapse:collapse; margin-bottom:14px; }}
+    table.sopl th, table.sopl td {{ border:1px solid #94a3b8; padding:3px 6px; }}
+    table.sopl th {{ background:#b4c6e7; font-weight:700; text-align:center; }}
+    tr.sec-hdr td {{ background:#e2e8f0; font-weight:800; }}
+    tr.grp-row td {{ font-weight:700; background:#f8fafc; }}
+    tr.tot-row td {{ background:#b4c6e7; font-weight:800; border-top:2px solid #0f172a; }}
+    td.indent {{ padding-left:18px; }}
+    td.ctr {{ text-align:center; }}
+    td.num {{ text-align:right; white-space:nowrap; }}
+    table.summary {{ width:320px; margin:12px auto 0 auto; border-collapse:collapse; }}
+    table.summary td {{ border:1px solid #94a3b8; padding:5px 10px; font-weight:700; }}
+    table.summary td.lbl {{ background:#f1f5f9; }}
+    table.summary td.val {{ text-align:right; background:#b4c6e7; }}
+    </style></head><body>{body_html}</body></html>"""
+
+    pnl_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    body {{ font-family:'Pyidaungsu','Segoe UI',Calibri,Arial,sans-serif; color:#0f172a; font-size:11px; margin:0; padding:8px; }}
+    h3 {{ margin:0; font-size:14px; }}
+    p {{ margin:2px 0 8px 0; font-weight:700; }}
+    table.pnl {{ width:100%; border-collapse:collapse; }}
+    table.pnl th, table.pnl td {{ border:1px solid #cbd5e1; padding:3px 7px; }}
+    table.pnl th {{ background:#9bbb59; color:#0f172a; font-weight:700; text-align:center; }}
+    tr.grp-red td.txt {{ color:#b91c1c; font-weight:700; }}
+    td.red {{ color:#b91c1c; font-weight:700; }}
+    tr.tot-grn td {{ background:#c4d79b; font-weight:800; }}
+    td.indent {{ padding-left:18px; }}
+    td.num {{ text-align:right; white-space:nowrap; }}
+    </style></head><body>
+    <h3>Treasure Millions Finance Co.,Ltd.</h3>
+    <p>Statement of Profit or Loss for {period_lbl}</p>
+    <table class='pnl'><thead><tr><th>Particular</th><th>MMK</th><th>MMK</th></tr></thead><tbody>{''.join(pnl_rows)}</tbody></table>
+    </body></html>"""
+
+    t1, t2 = st.tabs(["📄 Income & Expenditure (Detail)", "📊 Statement of Profit or Loss (MMK)"])
+    with t1:
+        components.html(full_html, height=940, scrolling=True)
+        _render_fs_print_button("Income and Expenditure (Detail)", f"Income and Expenditure (Detail) — {period_lbl}", body_html, btn_label="🖨️ Print SOPL Detail (A4)")
+    with t2:
+        components.html(pnl_html, height=940, scrolling=True)
+        _render_fs_print_button("Statement of Profit or Loss", f"Statement of Profit or Loss for {period_lbl}", pnl_html, btn_label="🖨️ Print P&L (A4)")
+
+
+elif menu == "🏛️ SOFP (Balance Sheet)":
+    st.title("🏛️ Statement of Financial Position (Balance Sheet)")
+    c1, c2, c3 = st.columns([1, 1, 1])
+    with c1:
+        sofp_from = st.date_input("From Date (TB Match)", value=datetime.today().replace(day=1), key="sofp_from", format="DD/MM/YYYY")
+    with c2:
+        sofp_to = st.date_input("As of Date", value=datetime.today(), key="sofp_to", format="DD/MM/YYYY")
+    with c3:
+        sofp_zero = st.checkbox("Balance 0 ဖြစ်သော COA များပါ ပြမည်", value=True, key="sofp_zero")
+
+    sofp_mode = st.radio(
+        "Balance Scope",
+        ["TB-Matched (From Date ~ As of Date + Opening)", "Cumulative (All History ~ As of Date)"],
+        horizontal=True,
+        key="sofp_mode",
+    )
+    eff_from = sofp_from if sofp_mode.startswith("TB-Matched") else None
+
+    bs_df = get_dynamic_coa_summary(from_dt=eff_from, to_dt=sofp_to, statement="BS", include_zero=sofp_zero)
+    pl_df = get_dynamic_coa_summary(from_dt=eff_from, to_dt=sofp_to, statement="PL", include_zero=True)
+
+    def _fmt_b(v):
+        val = float(v or 0.0)
+        return "-" if abs(val) < 0.005 else f"{val:,.2f}"
+
+    liab_order = [
+        "Capital",
+        "Provision Expenses",
+        "Provision Tax",
+        "Other Payable",
+        "Sundry Deposit A/C",
+        "Accrued Operating Expenses",
+    ]
+    asset_order = [
+        "Cash In Hand",
+        "Cash at Bank",
+        "Loan Receivable",
+        "Interest Receivable",
+        "Other Assets",
+        "Prepaid Expenses",
+        "Advance Tax",
+        "Advance for Other",
+        "Fixed Assets",
+        "Acc Depreciation",
+    ]
+
+    if not bs_df.empty:
+        is_acc_dep = (
+            bs_df["code"].astype(str).str.strip().str.startswith("1011")
+            | (bs_df["ac_group"].astype(str).str.strip().str.lower() == "acc depreciation")
+        )
+        a_raw = bs_df[(bs_df["normal_side"] == "Dr") | is_acc_dep].copy()
+        a_raw["closing_bal"] = a_raw.apply(
+            lambda r: -float(r["closing_bal"] or 0.0) if is_acc_dep.loc[r.name] else float(r["closing_bal"] or 0.0),
+            axis=1,
+        )
+        l_raw = bs_df[(bs_df["normal_side"] == "Cr") & (~is_acc_dep)].copy()
+    else:
+        a_raw = pd.DataFrame()
+        l_raw = pd.DataFrame()
+
+    a_df = _sort_coa_by_order(a_raw, asset_order)
+    l_df = _sort_coa_by_order(l_raw, liab_order)
+
+    inc_total = float(pl_df[pl_df["normal_side"] == "Cr"]["closing_bal"].sum()) if not pl_df.empty else 0.0
+    exp_total = float(pl_df[pl_df["normal_side"] == "Dr"]["closing_bal"].sum()) if not pl_df.empty else 0.0
+
+    # Left: Equity and Liability + INCOME (TB-matched)
+    left_rows = []
+    tot_eq_liab = 0.0
+    g_no = 0
+    if not l_df.empty:
+        for grp_name, gdf in l_df.groupby("ac_group", sort=False):
+            sub_rows = gdf[gdf["code"].astype(str).str.strip() != "20101004"]
+            if sub_rows.empty and not sofp_zero:
+                continue
+            g_no += 1
+            g_sum = float(sub_rows["closing_bal"].sum())
+            tot_eq_liab += g_sum
+            left_rows.append((str(g_no), grp_name, "", _fmt_b(g_sum), True))
+            for _, r in sub_rows.iterrows():
+                left_rows.append(("", str(r["ac_detail"]), _fmt_b(r["closing_bal"]), "", False))
+
+    if abs(inc_total) >= 0.005 or sofp_zero:
+        g_no += 1
+        tot_eq_liab += inc_total
+        left_rows.append((str(g_no), "INCOME", _fmt_b(inc_total), _fmt_b(inc_total), True))
+
+    # Right: Assets (with Acc Depreciation as contra-asset) + EXPENSES (TB-matched)
+    right_rows = []
+    tot_assets = 0.0
+    r_no = 0
+    if not a_df.empty:
+        for grp_name, gdf in a_df.groupby("ac_group", sort=False):
+            r_no += 1
+            g_sum = float(gdf["closing_bal"].sum())
+            tot_assets += g_sum
+            right_rows.append((str(r_no), grp_name, "", _fmt_b(g_sum), True))
+            for _, r in gdf.iterrows():
+                right_rows.append(("", str(r["ac_detail"]), _fmt_b(r["closing_bal"]), "", False))
+
+    if abs(exp_total) >= 0.005 or sofp_zero:
+        r_no += 1
+        tot_assets += exp_total
+        right_rows.append((str(r_no), "EXPENSES", _fmt_b(exp_total), _fmt_b(exp_total), True))
+
+    max_r = max(len(left_rows), len(right_rows))
+    trs = []
+    for i in range(max_r):
+        l_no, l_nm, l_amt, l_tot, l_grp = left_rows[i] if i < len(left_rows) else ("", "", "", "", False)
+        r_no_s, r_nm, r_amt, r_tot, r_grp = right_rows[i] if i < len(right_rows) else ("", "", "", "", False)
+        l_cls = " class='grp'" if l_grp else ""
+        r_cls = " class='grp'" if r_grp else ""
+        trs.append(
+            f"<tr>"
+            f"<td class='ctr'{l_cls}>{l_no}</td><td{l_cls}>{l_nm}</td><td class='num'{l_cls}>{l_amt}</td><td class='num'{l_cls}>{l_tot}</td>"
+            f"<td class='ctr'{r_cls}>{r_no_s}</td><td{r_cls}>{r_nm}</td><td class='num'{r_cls}>{r_amt}</td><td class='num'{r_cls}>{r_tot}</td>"
+            f"</tr>"
+        )
+
+    diff_sofp = tot_assets - tot_eq_liab
+    trs.append(
+        f"<tr class='tot-row'>"
+        f"<td colspan='2' class='ctr'>Total Equity and Liability</td><td class='num'></td><td class='num'>{_fmt_b(tot_eq_liab)}</td>"
+        f"<td colspan='2' class='ctr'>Total Assets</td><td class='num'></td><td class='num'>{_fmt_b(tot_assets)}</td>"
+        f"</tr>"
+    )
+
+    as_at_s = sofp_to.strftime("%d-%b-%y") if sofp_to else ""
+    body_html = f"""
+    <div class='hdr'>
+        <h3>Treasure Millions Finance Co.,Ltd</h3>
+        <div>Financing Company</div>
+        <p>Statement of Financial Position as at : {as_at_s}</p>
+        <div class='period-lbl'>Kyats</div>
+    </div>
+    <table class='sofp'><thead>
+        <tr><th>No</th><th>Equity and Liability</th><th>Amount</th><th>Total</th><th>No</th><th>Assets</th><th>Amount</th><th>Total</th></tr>
+    </thead><tbody>{''.join(trs)}</tbody></table>
+    <table class='check-box'>
+        <tr><td class='clbl'>Different (Assets - Eq &amp; Liab)</td><td class='cval'>{_fmt_b(diff_sofp)}</td></tr>
+    </table>
+    """
+    full_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    body {{ font-family:'Pyidaungsu','Segoe UI',Calibri,Arial,sans-serif; color:#0f172a; font-size:10.5px; margin:0; padding:8px; }}
+    .hdr {{ text-align:center; margin-bottom:8px; }}
+    .hdr h3 {{ margin:0; font-size:14px; }}
+    .hdr p {{ margin:2px 0; font-weight:700; }}
+    .period-lbl {{ text-align:right; font-weight:700; font-size:10.5px; }}
+    table.sofp {{ width:100%; border-collapse:collapse; }}
+    table.sofp th, table.sofp td {{ border:1px solid #94a3b8; padding:3px 5px; }}
+    table.sofp th {{ background:#b4c6e7; font-weight:700; text-align:center; }}
+    td.grp {{ font-weight:700; background:#f8fafc; }}
+    tr.tot-row td {{ background:#b4c6e7; font-weight:800; border-top:2px solid #0f172a; }}
+    td.ctr {{ text-align:center; }}
+    td.num {{ text-align:right; white-space:nowrap; }}
+    table.check-box {{ width:340px; margin:10px auto 0 auto; border-collapse:collapse; }}
+    table.check-box td {{ border:1px solid #94a3b8; padding:5px 10px; font-weight:700; }}
+    table.check-box td.clbl {{ background:#f1f5f9; }}
+    table.check-box td.cval {{ text-align:right; background:#dbeafe; }}
+    </style></head><body>{body_html}</body></html>"""
+
+    components.html(full_html, height=960, scrolling=True)
+    _render_fs_print_button(
+        "Statement of Financial Position",
+        f"Statement of Financial Position as at : {as_at_s}",
+        body_html,
+        btn_label="🖨️ Print SOFP (A4 Landscape)",
+        page_size="A4 landscape",
+    )
+    sofp_exp_df = pd.concat([
+        l_df.assign(Side="Equity & Liability") if not l_df.empty else pd.DataFrame(),
+        a_df.assign(Side="Assets") if not a_df.empty else pd.DataFrame(),
+    ], ignore_index=True)
+    x_bytes, x_mime, x_ext = _build_excel_download_bytes({"SOFP_TB_Matched": sofp_exp_df})
+    st.download_button(
+        f"📥 Download SOFP ({x_ext})",
+        data=x_bytes,
+        file_name=f"SOFP_{sofp_to.strftime('%Y%m%d')}{x_ext}",
+        mime=x_mime,
+        key="sofp_excel_dl",
+    )
+
+
+elif menu == "📊 Balance Sheet (Report)":
+    st.title("📊 Balance Sheet (Vertical Report Format)")
+    c1, c2, c3 = st.columns([1, 1, 1])
+    with c1:
+        bs_from = st.date_input("From Date (TB Match)", value=datetime.today().replace(day=1), key="bsr_from", format="DD/MM/YYYY")
+    with c2:
+        bs_to = st.date_input("As of Date", value=datetime.today(), key="bsr_to", format="DD/MM/YYYY")
+    with c3:
+        bs_zero = st.checkbox("Balance 0 ဖြစ်သော COA များပါ ပြမည်", value=True, key="bsr_zero")
+
+    bs_mode = st.radio(
+        "Balance Scope",
+        ["TB-Matched (From Date ~ As of Date + Opening)", "Cumulative (All History ~ As of Date)"],
+        horizontal=True,
+        key="bsr_mode",
+    )
+    eff_from = bs_from if bs_mode.startswith("TB-Matched") else None
+
+    bs_df = get_dynamic_coa_summary(from_dt=eff_from, to_dt=bs_to, statement="BS", include_zero=True)
+    pl_df = get_dynamic_coa_summary(from_dt=eff_from, to_dt=bs_to, statement="PL", include_zero=True)
+
+    def _fmt_v(v):
+        val = float(v or 0.0)
+        return "-" if abs(val) < 0.005 else f"{val:,.2f}"
+
+    def _grp_bal(group_names, is_contra=False):
+        if bs_df is None or bs_df.empty:
+            return [], 0.0
+        g_low = {g.strip().lower() for g in group_names}
+        sub = bs_df[bs_df["ac_group"].astype(str).str.strip().str.lower().isin(g_low)].copy()
+        if sub.empty:
+            return [], 0.0
+        out_items = []
+        tot = 0.0
+        for _, r in sub.iterrows():
+            code_s = str(r.get("code") or "").strip()
+            if code_s == "20101004":
+                continue
+            val = float(r.get("closing_bal") or 0.0)
+            if is_contra:
+                val = -abs(val) if abs(val) >= 0.005 else 0.0
+            if not bs_zero and abs(val) < 0.005:
+                continue
+            out_items.append((str(r["ac_detail"]), val))
+            tot += val
+        return out_items, round(tot, 2)
+
+    report_rows = []  # (row_type, label, amt_col, tot_col, excel_amt, excel_tot)
+
+    def _add_section(title_lbl, groups, total_lbl, is_contra=False, is_current_asset_extra=False):
+        report_rows.append(("sec", title_lbl, "", "", None, None))
+        sec_tot = 0.0
+        for g_name in groups:
+            items, g_tot = _grp_bal([g_name], is_contra=is_contra)
+            if not bs_zero and abs(g_tot) < 0.005 and not items:
+                continue
+            report_rows.append(("grp_red", g_name, _fmt_v(g_tot) if abs(g_tot) >= 0.005 else "-", _fmt_v(g_tot) if abs(g_tot) >= 0.005 else "-", round(g_tot, 2), round(g_tot, 2)))
+            for det_nm, val in items:
+                report_rows.append(("item", det_nm, _fmt_v(val), "", round(val, 2), None))
+            sec_tot += g_tot
+        if total_lbl:
+            report_rows.append(("subtot", total_lbl, "-", _fmt_v(sec_tot), None, round(sec_tot, 2)))
+        return round(sec_tot, 2)
+
+    # Non Current Assets
+    report_rows.append(("hdr_bold", "Non Current Assets", "", "", None, None))
+    t_fa = _add_section("Fixed Assets", ["Fixed Assets"], None, is_contra=False)
+    t_ad = _add_section("Accumulated Depreciation", ["Acc Depreciation"], None, is_contra=True)
+    t_oa = _add_section("Other Assets", ["Other Assets"], None, is_contra=False)
+    tot_nca = round(t_fa + t_ad + t_oa, 2)
+    report_rows.append(("tot_grn_red", "Total Non Current Assets", "-", _fmt_v(tot_nca), None, tot_nca))
+
+    # Current Assets
+    report_rows.append(("hdr_bold", "Current Assets", "-", "", None, None))
+    t_lr = _add_section("Loan Receivable", ["Loan Receivable"], None, is_contra=False)
+    t_ir = _add_section("Interest Receivable", ["Interest Receivable"], None, is_contra=False)
+    t_pe = _add_section("Prepaid Expenses", ["Prepaid Expenses"], None, is_contra=False)
+    t_at = _add_section("Advance Tax", ["Advance Tax"], None, is_contra=False)
+    t_ao = _add_section("Advance for Other", ["Advance for Other"], None, is_contra=False)
+    t_cb = _add_section("Cash at Bank", ["Cash at Bank"], None, is_contra=False)
+    t_ci = _add_section("Cash in Hand", ["Cash in Hand"], None, is_contra=False)
+    tot_ca = round(t_lr + t_ir + t_pe + t_at + t_ao + t_cb + t_ci, 2)
+    report_rows.append(("tot_grn_red", "Total Current Assets", "-", _fmt_v(tot_ca), None, tot_ca))
+
+    tot_assets = round(tot_nca + tot_ca, 2)
+    report_rows.append(("tot_grn_red", "Total Assets", "-", _fmt_v(tot_assets), None, tot_assets))
+
+    # Equity
+    report_rows.append(("hdr_bold", "Equity", "", "", None, None))
+    eq_items, eq_base = _grp_bal(["Capital"], is_contra=False)
+    for det_nm, val in eq_items:
+        report_rows.append(("item", det_nm, "", _fmt_v(val), None, round(val, 2)))
+    inc_v = float(pl_df[pl_df["normal_side"] == "Cr"]["closing_bal"].sum()) if (pl_df is not None and not pl_df.empty) else 0.0
+    exp_v = float(pl_df[pl_df["normal_side"] == "Dr"]["closing_bal"].sum()) if (pl_df is not None and not pl_df.empty) else 0.0
+    net_pl = round(inc_v - exp_v, 2)
+    report_rows.append(("pl_blue", "Profit or Loss For the Year", "", _fmt_v(net_pl), None, net_pl))
+    tot_equity = round(eq_base + net_pl, 2)
+    report_rows.append(("tot_grn_red", "Total Equity", "-", _fmt_v(tot_equity), None, tot_equity))
+
+    # Current Liabilities
+    report_rows.append(("hdr_bold", "Current Liabilities", "", "-", None, None))
+    t_pe_l = _add_section("Provision Expenses", ["Provision Expenses", "Sundry Deposit A/C", "Accrued Operating Expenses"], None, is_contra=False)
+    t_pt_l = _add_section("Provision Tax", ["Provision Tax"], None, is_contra=False)
+    t_op_l = _add_section("Other Payable", ["Other Payable"], None, is_contra=False)
+    tot_cl = round(t_pe_l + t_pt_l + t_op_l, 2)
+    report_rows.append(("tot_grn_red", "Total Current Liabilities", "-", _fmt_v(tot_cl), None, tot_cl))
+    report_rows.append(("tot_grn_red", "Total Liabilities", "-", _fmt_v(tot_cl), None, tot_cl))
+
+    tot_eq_liab = round(tot_equity + tot_cl, 2)
+    report_rows.append(("tot_grn_red", "Total Equity & Liabilities", "-", _fmt_v(tot_eq_liab), None, tot_eq_liab))
+
+    diff_bs = round(tot_assets - tot_eq_liab, 2)
+    as_at_lbl = bs_to.strftime("%d-%b-%Y") if bs_to else ""
+
+    trs_html = []
+    excel_rows = []
+    for rtype, lbl, amt_s, tot_s, ex_a, ex_t in report_rows:
+        excel_rows.append({"Particular": lbl, "MMK_Amount": ex_a, "MMK_Total": ex_t})
+        if rtype == "hdr_bold":
+            trs_html.append(f"<tr><td class='btxt'>{lbl}</td><td class='num btxt'>{amt_s}</td><td class='num btxt'>{tot_s}</td></tr>")
+        elif rtype == "sec":
+            trs_html.append(f"<tr><td class='rtxt'>{lbl}</td><td class='num'>{amt_s}</td><td class='num'>{tot_s}</td></tr>")
+        elif rtype == "grp_red":
+            trs_html.append(f"<tr><td class='rtxt'>{lbl}</td><td class='num rtxt'>{amt_s}</td><td class='num rtxt'>{tot_s}</td></tr>")
+        elif rtype == "pl_blue":
+            trs_html.append(f"<tr><td class='bluetxt'>{lbl}</td><td class='num'>{amt_s}</td><td class='num bluetxt'>{tot_s}</td></tr>")
+        elif rtype == "tot_grn_red":
+            trs_html.append(f"<tr class='grn-tot'><td class='rtxt'>{lbl}</td><td class='num'>{amt_s}</td><td class='num rtxt'>{tot_s}</td></tr>")
+        else:
+            trs_html.append(f"<tr><td class='indent'>{lbl}</td><td class='num'>{amt_s}</td><td class='num'>{tot_s}</td></tr>")
+
+    body_html = f"""
+    <div class='hdr'>
+        <h2>Treasure Million Finance Co.,Ltd.</h2>
+        <p>Balance Sheet as at &nbsp;&nbsp;&nbsp;&nbsp; <strong>{as_at_lbl}</strong></p>
+    </div>
+    <table class='bsv'>
+        <thead><tr><th>Particular</th><th>MMK</th><th>MMK</th></tr></thead>
+        <tbody>{''.join(trs_html)}</tbody>
+    </table>
+    <table class='check-box'>
+        <tr><td class='clbl'>Different (Assets - Eq &amp; Liab)</td><td class='cval'>{_fmt_v(diff_bs)}</td></tr>
+    </table>
+    """
+
+    extra_css_bs = """
+        table.bsv th { background:#9bbb59; color:#0f172a; font-weight:700; text-align:center; }
+        td.indent { padding-left:16px; }
+        td.btxt { font-weight:800; color:#0f172a; }
+        td.rtxt { font-weight:700; color:#b91c1c; }
+        td.bluetxt { font-weight:700; color:#1d4ed8; }
+        tr.grn-tot td { background:#c4d79b; font-weight:800; border-top:2px solid #0f172a; }
+    """
+
+    full_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    body {{ font-family:'Pyidaungsu','Segoe UI',Calibri,Arial,sans-serif; color:#0f172a; font-size:11px; margin:0; padding:8px; }}
+    .hdr h2 {{ margin:0 0 6px 0; font-size:15px; font-weight:800; }}
+    .hdr p {{ margin:0 0 10px 0; font-size:12px; }}
+    table.bsv {{ width:100%; border-collapse:collapse; }}
+    table.bsv th, table.bsv td {{ border:1px solid #cbd5e1; padding:4px 8px; }}
+    {extra_css_bs}
+    td.num {{ text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }}
+    table.check-box {{ width:340px; margin:12px auto 0 auto; border-collapse:collapse; }}
+    table.check-box td {{ border:1px solid #94a3b8; padding:5px 10px; font-weight:700; }}
+    table.check-box td.clbl {{ background:#f1f5f9; }}
+    table.check-box td.cval {{ text-align:right; background:#dbeafe; }}
+    </style></head><body>{body_html}</body></html>"""
+
+    components.html(full_html, height=980, scrolling=True)
+
+    c_p, c_x = st.columns([1, 1])
+    with c_p:
+        _render_fs_print_button(
+            "Balance Sheet",
+            f"Balance Sheet as at : {as_at_lbl}",
+            body_html,
+            btn_label="🖨️ Print Balance Sheet (A4 Portrait)",
+            page_size="A4 portrait",
+            extra_css=extra_css_bs,
+        )
+    with c_x:
+        df_bs_exp = pd.DataFrame(excel_rows)
+        x_bytes, x_mime, x_ext = _build_excel_download_bytes({"Balance_Sheet": df_bs_exp})
+        st.download_button(
+            f"📥 Download Balance Sheet ({x_ext})",
+            data=x_bytes,
+            file_name=f"Balance_Sheet_{bs_to.strftime('%Y%m%d')}{x_ext}",
+            mime=x_mime,
+            key="bsr_excel_dl",
+            use_container_width=True,
+        )
